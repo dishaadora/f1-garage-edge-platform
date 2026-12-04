@@ -18,6 +18,7 @@ middleware, or templating.
 Endpoints:
     GET  /health                 -> {"status": "ok"}
     POST /query  {"sql": "..."}  -> {"columns": [...], "rows": [[...], ...]}
+                                    (503 until the session has Parquet data)
 
 Usage:
     python query_api.py --session-id 2024-monza-R --data-dir ./data --port 8000
@@ -26,6 +27,7 @@ Usage:
 import argparse
 import json
 import logging
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import duckdb
@@ -34,22 +36,24 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("query_api")
 
 
-def build_connection(session_id: str, data_dir: str) -> duckdb.DuckDBPyConnection:
+def create_views(con: duckdb.DuckDBPyConnection, session_id: str, data_dir: str) -> None:
     """Same view-per-channel logic as query_session.py's CLI version --
     car_data and pos_data have different schemas, so each channel gets
-    its own view over its own glob pattern."""
-    con = duckdb.connect()
+    its own view over its own glob pattern.
+
+    Raises duckdb.Error if no Parquet exists yet: DuckDB reads a file's
+    schema when the view is created."""
     con.execute(f"""
         CREATE VIEW car_data AS
         SELECT * FROM read_parquet('{data_dir}/{session_id}/car_data/*.parquet')
     """)
-    return con
 
 
 class QueryHandler(BaseHTTPRequestHandler):
     # Set by main() before the server starts -- shared across all
-    # requests. DuckDB connections are safe to use from multiple
-    # threads for read-only querying, which is all this does.
+    # requests. One DuckDB connection is NOT safe to query from several
+    # threads at once (results get mixed up), so each request runs on
+    # its own cursor() over this same database.
     #
     # NOTE: deliberately NOT named "connection" -- BaseHTTPRequestHandler's
     # own parent class (socketserver.BaseRequestHandler) already uses
@@ -58,6 +62,31 @@ class QueryHandler(BaseHTTPRequestHandler):
     # shadows the DuckDB connection with a socket object; found this
     # by actually testing the running server, not by inspection.
     db_connection: duckdb.DuckDBPyConnection = None
+    session_id: str = ""
+    data_dir: str = ""
+
+    # A fresh node has no Parquet until the first ingest flush, so the
+    # views are created by the first query that finds data, not at
+    # startup (which crash-looped the pod). The lock stops two
+    # simultaneous first queries from both creating them.
+    views_ready = False
+    views_lock = threading.Lock()
+
+    def _ensure_views(self) -> bool:
+        cls = type(self)
+        with cls.views_lock:
+            if not cls.views_ready:
+                try:
+                    create_views(cls.db_connection, cls.session_id, cls.data_dir)
+                except duckdb.Error as e:
+                    # No files yet, or the first file is still being
+                    # written. Both clear up by themselves, so retry on
+                    # the next query and log the real reason.
+                    log.warning("data not ready: %s", e)
+                    return False
+                cls.views_ready = True
+                log.info("views created")
+            return True
 
     def _send_json(self, status: int, payload: dict):
         body = json.dumps(payload).encode("utf-8")
@@ -86,8 +115,13 @@ class QueryHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": f"expected JSON body with a 'sql' field: {e}"})
             return
 
+        if not self._ensure_views():
+            # 503 (try again later), not 400: the request itself is fine.
+            self._send_json(503, {"error": "no readable data for this session yet, try again shortly"})
+            return
+
         try:
-            df = self.db_connection.execute(sql).fetchdf()
+            df = self.db_connection.cursor().execute(sql).fetchdf()
         except Exception as e:
             # Fail soft, same principle as the Go ingest service: a bad
             # query (typo, unknown column) shouldn't take the service
@@ -115,7 +149,9 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
-    QueryHandler.db_connection = build_connection(args.session_id, args.data_dir)
+    QueryHandler.db_connection = duckdb.connect()
+    QueryHandler.session_id = args.session_id
+    QueryHandler.data_dir = args.data_dir
 
     server = ThreadingHTTPServer(("0.0.0.0", args.port), QueryHandler)
     log.info("query_api: listening on :%d, session=%s, data-dir=%s",

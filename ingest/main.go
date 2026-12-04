@@ -58,6 +58,15 @@ type rawEvent struct {
 	DRS                *float64 `json:"DRS"`
 }
 
+// knownChannels lists the only "source" values accepted. The source becomes
+// a folder name on disk, so an unchecked value like "../x" could write
+// outside the session folder, and endless made-up names would each get
+// their own buffer and folder. A new channel must be added here.
+var knownChannels = map[string]bool{
+	"car_data": true,
+	"pos_data": true,
+}
+
 // buffer holds not-yet-flushed events for one channel (e.g. "car_data"),
 // guarded by its own mutex so channels can be written to concurrently
 // without contending on a single global lock.
@@ -118,6 +127,11 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing source", http.StatusBadRequest)
 		return
 	}
+	if !knownChannels[raw.Source] {
+		log.Printf("ingest: rejecting unknown source %.64q", raw.Source)
+		http.Error(w, "unknown source", http.StatusBadRequest)
+		return
+	}
 
 	e := event{
 		Driver:             raw.Driver,
@@ -157,6 +171,41 @@ func (s *server) flushAll() {
 	}
 }
 
+// writeParquetFile writes to a temporary name, then renames it into place.
+// The rename is atomic on the node's Linux filesystem and ".tmp" does not
+// match the query service's *.parquet glob, so readers never see a
+// half-written file, even if this process dies mid-write.
+func writeParquetFile(filename string, events []event) (err error) {
+	tmp := filename + ".tmp"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			f.Close() // harmless if already closed
+			os.Remove(tmp)
+		}
+	}()
+
+	writer := parquet.NewGenericWriter[event](f)
+	if _, err = writer.Write(events); err != nil {
+		return err
+	}
+	if err = writer.Close(); err != nil {
+		return err
+	}
+	// Flush to disk before the rename makes the file visible.
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	// Must be closed before renaming: Windows can't rename an open file.
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filename)
+}
+
 func (s *server) flushChannel(channel string) {
 	b := s.bufferFor(channel)
 
@@ -178,20 +227,8 @@ func (s *server) flushChannel(channel string) {
 	}
 
 	filename := filepath.Join(dir, fmt.Sprintf("%d.parquet", time.Now().UnixNano()))
-	f, err := os.Create(filename)
-	if err != nil {
-		log.Printf("flush: could not create file %s: %v", filename, err)
-		return
-	}
-	defer f.Close()
-
-	writer := parquet.NewGenericWriter[event](f)
-	if _, err := writer.Write(toWrite); err != nil {
+	if err := writeParquetFile(filename, toWrite); err != nil {
 		log.Printf("flush: write failed for %s: %v", filename, err)
-		return
-	}
-	if err := writer.Close(); err != nil {
-		log.Printf("flush: close failed for %s: %v", filename, err)
 		return
 	}
 
