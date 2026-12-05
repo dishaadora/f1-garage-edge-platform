@@ -1,0 +1,16 @@
+# Copy to terraform.tfvars (git-ignored) to avoid typing -var flags.
+# bring-up.ps1 does NOT need this file: it detects your IP and passes vars itself.
+
+# Your public IP as a /32. Find it with:
+#   (Invoke-RestMethod https://checkip.amazonaws.com).Trim()
+allowed_cidr = "203.0.113.10/32"
+
+# Helm session.id. Changing it later REPLACES the instance (wipes its data).
+session_id = "2024-monza-R"
+
+# Optional overrides (defaults shown):
+# aws_region    = "ap-southeast-2"
+# aws_profile   = "garage"
+# instance_type = "t3.small"
+# image_tag     = "latest"
+# repo_ref      = "main"

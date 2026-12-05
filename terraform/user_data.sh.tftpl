@@ -1,0 +1,87 @@
+#!/bin/bash
+# Boot script for one trackside node (Amazon Linux 2023).
+# Rendered by Terraform templatefile(): Terraform substitutes its own
+# template placeholders everywhere in this file, comments included, so shell
+# variables below use the plain $NAME form only (never the braced form).
+#
+# Runs once, as root, on first boot via cloud-init.
+# Log:    /var/log/garage-bootstrap.log
+# Marker: /var/lib/garage-bootstrap.done
+
+set -euo pipefail
+
+LOG=/var/log/garage-bootstrap.log
+MARKER=/var/lib/garage-bootstrap.done
+exec >>"$LOG" 2>&1
+trap 'echo "garage bootstrap FAILED at line $LINENO (exit $?)"' ERR
+
+if [ -f "$MARKER" ]; then
+  echo "marker present, bootstrap already done"
+  exit 0
+fi
+
+# cloud-init runs without a login environment; helm needs HOME for its cache.
+export HOME=/root
+export PATH=/usr/local/bin:$PATH
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+
+echo "== $(date -Is) garage bootstrap start"
+
+# --- 1. OS packages -------------------------------------------------------
+dnf install -y git tar
+
+# --- 2. k3s ---------------------------------------------------------------
+# Traefik is disabled: services are exposed as NodePorts, no ingress needed.
+# AL2023 runs SELinux in permissive mode, so the k3s-selinux RPM (whose repo
+# does not target AL2023) is skipped.
+echo "== installing k3s"
+curl -sfL https://get.k3s.io -o /tmp/k3s-install.sh
+INSTALL_K3S_SKIP_SELINUX_RPM=true \
+INSTALL_K3S_EXEC="--disable traefik --write-kubeconfig-mode 0644" \
+  sh /tmp/k3s-install.sh
+
+echo "== waiting for k3s node to be Ready"
+for i in $(seq 1 60); do
+  if k3s kubectl get nodes 2>/dev/null | grep -q " Ready"; then
+    break
+  fi
+  sleep 5
+done
+k3s kubectl get nodes
+
+# --- 3. Helm (pinned version, checksum verified) --------------------------
+HELM_VERSION="${helm_version}"
+HELM_TGZ="helm-$HELM_VERSION-linux-amd64.tar.gz"
+echo "== installing helm $HELM_VERSION"
+cd /tmp
+curl -sfLO "https://get.helm.sh/$HELM_TGZ"
+curl -sfLO "https://get.helm.sh/$HELM_TGZ.sha256sum"
+sha256sum -c "$HELM_TGZ.sha256sum"
+tar -xzf "$HELM_TGZ"
+install -m 0755 linux-amd64/helm /usr/local/bin/helm
+helm version
+
+# --- 4. Chart source --------------------------------------------------------
+echo "== cloning ${repo_url} (${repo_ref})"
+rm -rf /opt/garage/repo
+mkdir -p /opt/garage
+git clone --depth 1 --branch "${repo_ref}" "${repo_url}" /opt/garage/repo
+
+# --- 5. Deploy the garage stack ---------------------------------------------
+# pullPolicy Always: images now come from a real registry, so pick up the
+# latest pushed tag. No --wait: a slow image pull should not fail the boot
+# script, so check the pods separately.
+echo "== helm upgrade --install garage-stack"
+helm upgrade --install garage-stack /opt/garage/repo/garage-stack \
+  --set-string session.id="${session_id}" \
+  --set-string ingest.image.repository="${ingest_image}" \
+  --set-string ingest.image.tag="${image_tag}" \
+  --set-string ingest.image.pullPolicy=Always \
+  --set-string query.image.repository="${query_image}" \
+  --set-string query.image.tag="${image_tag}" \
+  --set-string query.image.pullPolicy=Always
+
+k3s kubectl get pods -o wide || true
+
+touch "$MARKER"
+echo "== $(date -Is) garage bootstrap complete"
