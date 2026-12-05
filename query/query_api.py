@@ -36,16 +36,23 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("query_api")
 
 
-def create_views(con: duckdb.DuckDBPyConnection, session_id: str, data_dir: str) -> None:
-    """Same view-per-channel logic as query_session.py's CLI version --
-    car_data and pos_data have different schemas, so each channel gets
-    its own view over its own glob pattern.
+# Channels exposed as SQL views. Each has its own schema and folder:
+# car_data = telemetry samples, laps = one row per completed lap (lap and
+# sector times, tyre compound/age, stint, pit timing).
+CHANNELS = ("car_data", "laps")
 
-    Raises duckdb.Error if no Parquet exists yet: DuckDB reads a file's
-    schema when the view is created."""
+
+def create_view(con: duckdb.DuckDBPyConnection, channel: str,
+                session_id: str, data_dir: str) -> None:
+    """Same view-per-channel logic as query-session.py's CLI version --
+    channels have different schemas, so each gets its own view over its
+    own glob pattern.
+
+    Raises duckdb.Error if that channel has no Parquet yet: DuckDB reads a
+    file's schema when the view is created."""
     con.execute(f"""
-        CREATE VIEW car_data AS
-        SELECT * FROM read_parquet('{data_dir}/{session_id}/car_data/*.parquet')
+        CREATE VIEW {channel} AS
+        SELECT * FROM read_parquet('{data_dir}/{session_id}/{channel}/*.parquet')
     """)
 
 
@@ -65,28 +72,36 @@ class QueryHandler(BaseHTTPRequestHandler):
     session_id: str = ""
     data_dir: str = ""
 
-    # A fresh node has no Parquet until the first ingest flush, so the
-    # views are created by the first query that finds data, not at
-    # startup (which crash-looped the pod). The lock stops two
-    # simultaneous first queries from both creating them.
-    views_ready = False
+    # A fresh node has no Parquet until the first ingest flush, so views
+    # are created by queries that find data, not at startup (which
+    # crash-looped the pod). Each channel's view is created separately as
+    # soon as its first file exists: car_data can be queryable before the
+    # first lap has finished. The lock stops two simultaneous queries from
+    # both creating the same view.
+    views_created: set = set()
     views_lock = threading.Lock()
 
     def _ensure_views(self) -> bool:
+        """Create any view whose data has appeared. True if at least one
+        view exists (so the query can run)."""
         cls = type(self)
         with cls.views_lock:
-            if not cls.views_ready:
+            for channel in CHANNELS:
+                if channel in cls.views_created:
+                    continue
                 try:
-                    create_views(cls.db_connection, cls.session_id, cls.data_dir)
+                    create_view(cls.db_connection, channel, cls.session_id, cls.data_dir)
                 except duckdb.Error as e:
-                    # No files yet, or the first file is still being
-                    # written. Both clear up by themselves, so retry on
-                    # the next query and log the real reason.
-                    log.warning("data not ready: %s", e)
-                    return False
-                cls.views_ready = True
-                log.info("views created")
-            return True
+                    # No files for this channel yet, or the first file is
+                    # still being written. Both clear up by themselves, so
+                    # retry on the next query.
+                    log.debug("%s not ready: %s", channel, e)
+                    continue
+                cls.views_created.add(channel)
+                log.info("view %s created", channel)
+            if not cls.views_created:
+                log.warning("data not ready: no Parquet files for any channel yet")
+            return bool(cls.views_created)
 
     def _send_json(self, status: int, payload: dict):
         body = json.dumps(payload).encode("utf-8")

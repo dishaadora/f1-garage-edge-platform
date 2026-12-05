@@ -35,8 +35,10 @@ gcloud-service-account*.json
 .idea/
 
 ingest/data/
+/data/
 ingest/ingest
 kind.exe
 
 # --- Personal notes (kept local, not pushed) ---
 ARCHITECTURE.md
+CLAUDE.md

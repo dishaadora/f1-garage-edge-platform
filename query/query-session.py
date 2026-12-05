@@ -9,6 +9,7 @@ always reflect the latest flush.
 Usage:
     python query_session.py --session-id 2024-monza-R
     python query_session.py --session-id 2024-monza-R --sql "SELECT driver, MAX(speed) FROM car_data GROUP BY driver"
+    python query_session.py --session-id 2024-monza-R --sql "SELECT lap_number, compound, tyre_life, sector1_seconds, sector2_seconds, sector3_seconds FROM laps ORDER BY lap_number"
 """
 
 import argparse
@@ -18,12 +19,23 @@ import duckdb
 def build_connection(session_id: str, data_dir: str) -> duckdb.DuckDBPyConnection:
     con = duckdb.connect()
 
-    # One view per channel -- car_data and pos_data have different
-    # schemas, so they can't share a single glob pattern.
+    # One view per channel -- car_data and laps have different schemas,
+    # so they can't share a single glob pattern.
     con.execute(f"""
         CREATE VIEW car_data AS
         SELECT * FROM read_parquet('{data_dir}/{session_id}/car_data/*.parquet')
     """)
+
+    # One row per completed lap: lap and sector times, tyre compound and
+    # age, stint, pit timing. Skipped (with a note) if no lap has been
+    # ingested yet, so telemetry-only data still works.
+    try:
+        con.execute(f"""
+            CREATE VIEW laps AS
+            SELECT * FROM read_parquet('{data_dir}/{session_id}/laps/*.parquet')
+        """)
+    except duckdb.Error:
+        print("note: no laps data yet; only car_data is available")
 
     # Uncomment once pos_data is being ingested too:
     # con.execute(f"""

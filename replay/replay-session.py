@@ -6,6 +6,11 @@ telemetry already pulled via FastF1, sorts every sample into one
 combined timeline, and emits each row over HTTP at the same relative
 pacing it originally occurred in (optionally sped up).
 
+Two channels are sent:
+  - car_data: ~4 telemetry samples/second (speed, throttle, RPM, ...)
+  - laps:     one event per completed lap (lap and sector times, tyre
+              compound and age, stint, pit timing), sent when the lap ends
+
 This feeds your ingest service the way a real trackside feed would --
 the ingest side shouldn't be able to tell the difference.
 
@@ -73,6 +78,16 @@ def load_combined_timeline(year: int, grand_prix: str, session_type: str,
         # Lap objects with a working get_car_data() method, rather than
         # plain pandas Series.
         for _, lap in driver_laps.iterlaps():
+            # One "laps" event per lap, emitted at the moment the lap
+            # ends (lap["Time"]), the way a timing feed publishes it.
+            # Emitted even if the lap's telemetry is missing below: the
+            # lap still happened and its timing is still valid.
+            if pd.isna(lap["Time"]):
+                log.warning("Driver %s lap %s has no end time, no laps event",
+                            driver, lap["LapNumber"])
+            else:
+                frames.append(pd.DataFrame([lap_to_row(lap, driver)]))
+
             car = lap.get_car_data()
             car = car.reset_index(drop=True)
 
@@ -81,12 +96,19 @@ def load_combined_timeline(year: int, grand_prix: str, session_type: str,
                             driver, lap["LapNumber"])
                 continue
 
+            # FastF1's car-data "Time" restarts at 0 for every lap; the
+            # session-wide clock is "SessionTime". Use SessionTime as the
+            # timeline key so laps (and drivers) replay in true order and
+            # line up with the "laps" events, whose lap["Time"] is also
+            # session time. (Before this fix, multi-lap replays interleaved
+            # laps and session_time_seconds was really lap-relative.)
+            car["Time"] = car["SessionTime"]
+            car = car.drop(columns=["SessionTime"])
+
             # Prefix telemetry columns with "car_" so combined events (from
             # multiple drivers/channels/laps) can be told apart later.
             # - "Time" is left unprefixed: it's the sort key for the
-            #   combined timeline below. It's already elapsed-from-
-            #   session-start, so laps concatenate in correct
-            #   chronological order with no manual offset needed.
+            #   combined timeline below (session time, see above).
             # - "Source" is excluded entirely: FastF1's own telemetry
             #   already includes a native "Source" column (marking each
             #   row as "car" or "interpolation"), which collides with our
@@ -111,10 +133,60 @@ def load_combined_timeline(year: int, grand_prix: str, session_type: str,
         raise RuntimeError("No telemetry loaded for any requested driver/lap combination")
 
     combined = pd.concat(frames, ignore_index=True, sort=False)
-    combined = combined.sort_values("Time").reset_index(drop=True)
-    log.info("Combined timeline: %d events across %d driver(s), %d lap-segments",
-              len(combined), len(drivers), len(frames))
+    # Stable sort: a lap's final telemetry sample and its "laps" event can
+    # share a timestamp; keep their original order.
+    combined = combined.sort_values("Time", kind="stable").reset_index(drop=True)
+    n_laps = int((combined["Source"] == LAPS_SOURCE).sum())
+    log.info("Combined timeline: %d events (%d telemetry, %d laps) across %d driver(s)",
+              len(combined), len(combined) - n_laps, n_laps, len(drivers))
     return combined
+
+
+LAPS_SOURCE = "laps"
+
+# FastF1 laps column -> JSON key sent to the ingest service ("laps" schema
+# in ingest/main.go). Timedelta columns become seconds via _to_json_safe.
+LAP_FIELDS = {
+    "Team": "team",
+    "LapStartTime": "lap_start_seconds",
+    "LapTime": "lap_time_seconds",
+    "Sector1Time": "sector1_seconds",
+    "Sector2Time": "sector2_seconds",
+    "Sector3Time": "sector3_seconds",
+    "SpeedI1": "speed_i1",
+    "SpeedI2": "speed_i2",
+    "SpeedFL": "speed_fl",
+    "SpeedST": "speed_st",
+    "Compound": "compound",
+    "TyreLife": "tyre_life",
+    "FreshTyre": "fresh_tyre",
+    "Stint": "stint",
+    "Position": "position",
+    "PitInTime": "pit_in_seconds",
+    "PitOutTime": "pit_out_seconds",
+    "TrackStatus": "track_status",
+    "IsPersonalBest": "is_personal_best",
+    "Deleted": "deleted",
+    "IsAccurate": "is_accurate",
+}
+
+# FastF1 stores these as floats (1.0, 2.0) but they are whole numbers; the
+# Go side decodes them as integers and would reject "1.0".
+LAP_INT_FIELDS = {"tyre_life", "stint", "position"}
+
+
+def lap_to_row(lap: pd.Series, driver: str) -> dict:
+    """One timeline row for a completed lap. Its lap fields are prefixed
+    "lap_" so row_to_event() can tell them apart from "car_" telemetry."""
+    row = {
+        "Time": lap["Time"],
+        "Driver": driver,
+        "Source": LAPS_SOURCE,
+        "LapNumber": int(lap["LapNumber"]),
+    }
+    for col, key in LAP_FIELDS.items():
+        row[f"lap_{key}"] = lap.get(col)
+    return row
 
 
 def _to_json_safe(val):
@@ -145,9 +217,16 @@ def row_to_event(row: pd.Series) -> dict:
         "lap_number": _to_json_safe(row["LapNumber"]),
         "session_time_seconds": row["Time"].total_seconds(),
     }
+    # Each row carries only its own channel's fields; the other channel's
+    # columns are NaN from the concat and are left out entirely.
+    prefix = "lap_" if row["Source"] == LAPS_SOURCE else "car_"
     for col in row.index:
-        if col.startswith("car_"):
-            event[col.replace("car_", "")] = _to_json_safe(row[col])
+        if col.startswith(prefix):
+            key = col[len(prefix):]
+            value = _to_json_safe(row[col])
+            if key in LAP_INT_FIELDS and value is not None:
+                value = int(value)
+            event[key] = value
     return event
 
 

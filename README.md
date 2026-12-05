@@ -35,10 +35,10 @@ A reproducible "garage in a box" stack:
 - A **Go** service ingests the telemetry feed and writes it locally as Parquet
 - **DuckDB** answers engineer queries against that local data instantly, with
   zero network dependency
-- A sync worker ships data to **GCS** whenever connectivity allows, with retry
-  logic for a flaky uplink
-- **dbt** (on Spark/BigQuery) builds season-wide analytics marts from the
-  synced data
+- A sync worker ships data to **Amazon S3** whenever connectivity allows, with
+  retry logic for a flaky uplink
+- **dbt** (on DuckDB, via `dbt-duckdb`) builds season-wide analytics marts
+  (lap summaries, sector times, tyre stints) from the synced data
 - **Prometheus + Grafana** monitor the garage rig itself — ingest lag, disk,
   sync backlog
 - **Loki** holds logs for debugging a failed session after the fact
@@ -68,11 +68,51 @@ plainly here rather than left for a reviewer to discover.
                                                                   │ (when link is up)
                                                                   ▼
  ┌──────────────────────────────── Cloud (AWS) ──────────────────────────────────┐
- │   S3 (raw sync)  ──▶  dbt / Spark  ──▶  season-wide marts (Redshift)          │
+ │   S3 (raw Parquet)  ──▶  dbt on DuckDB  ──▶  season-wide marts (Parquet)      │
  └────────────────────────────────────────────────────────────────────────────────┘
 
  Observability (both sides): Prometheus ── Grafana ── Loki
  Provisioning: Terraform (nodes) + Helm (services), same chart at every circuit
+```
+
+**Why S3 + dbt on DuckDB (and not GCS/BigQuery or Spark/Redshift):** the
+trackside nodes already run on AWS, so S3 keeps everything in one cloud and one
+IAM model (each node's role can write only to its own prefix, with no access
+keys on the box). DuckDB reads the Parquet files in S3 directly, so the marts
+need no warehouse cluster to pay for. At a season of telemetry that is plenty;
+a warehouse would be the next step only at far larger scale.
+
+## Data channels
+
+Each channel is a separate Parquet folder per session
+(`<data-dir>/<session>/<channel>/`) and a SQL view of the same name.
+
+| Channel | Rows | Key columns | Used for |
+|---|---|---|---|
+| `car_data` | ~4 per second per car | `speed`, `throttle`, `brake`, `rpm`, `n_gear`, `drs`, `session_time_seconds` | Traces, top speed, braking points |
+| `laps` | 1 per completed lap, sent when the lap ends | `lap_time_seconds`, `sector1/2/3_seconds`, `compound`, `tyre_life`, `fresh_tyre`, `stint`, `position`, `pit_in/out_seconds`, `speed_i1/i2/fl/st`, `track_status`, `is_accurate` | Sector times, tyre stints, pit stops |
+| `pos_data` | reserved | X/Y/Z position | Not replayed yet |
+
+`laps` comes from FastF1's lap timing, which is where sector times and tyre
+compounds live (they are not part of car telemetry). It has its own schema, so
+it is a separate channel rather than mostly-empty columns on `car_data`. Lap 1
+has no sector-1 time (standing start), so timing columns are nullable.
+
+Example queries:
+
+```sql
+-- Sector times per lap
+SELECT driver, lap_number, sector1_seconds, sector2_seconds, sector3_seconds, lap_time_seconds
+FROM laps ORDER BY driver, lap_number;
+
+-- Tyre stints
+SELECT driver, stint, compound, min(lap_number) AS first_lap, max(lap_number) AS last_lap,
+       count(*) AS laps, round(avg(lap_time_seconds), 3) AS avg_lap_s
+FROM laps WHERE is_accurate GROUP BY ALL ORDER BY driver, stint;
+
+-- Top speed per lap, joined to the tyre it was set on
+SELECT c.lap_number, l.compound, l.tyre_life, max(c.speed) AS top_speed
+FROM car_data c JOIN laps l USING (driver, lap_number) GROUP BY ALL ORDER BY 1;
 ```
 
 ## Tech stack
@@ -81,40 +121,44 @@ plainly here rather than left for a reviewer to discover.
 |---|---|
 | Languages | Python, Go, SQL |
 | Local storage / query | Parquet, DuckDB |
-| Cloud data | Spark, dbt, GCS, BigQuery |
-| Infra | Terraform, Helm, Kubernetes, GCP |
+| Cloud data | Amazon S3, dbt (`dbt-duckdb`) |
+| Infra | Terraform, Helm, Kubernetes (k3s, kind), Docker, AWS (EC2, VPC, IAM, SSM), GHCR |
 | Observability | Prometheus, Grafana, Loki |
 
 ## Repo structure
 
 ```
-replay/          Python: session exploration + simulated live replay
-ingest/          Go: telemetry ingest service (writes local Parquet)
-query/           DuckDB-backed query API/CLI
-helm/            Helm chart for the trackside stack
-terraform/       Provisions a trackside node for any circuit
-dbt/             Cloud-side transformation and marts
-observability/   Prometheus / Grafana / Loki configs
-docs/            Architecture notes and diagrams
+replay/          Python: session exploration + simulated live replay (car_data + laps)
+ingest/          Go: telemetry ingest service (writes local Parquet per channel)
+query/           DuckDB query API (query_api.py) and local CLI (query-session.py)
+garage-stack/    Helm chart for the trackside stack (ingest + query)
+terraform/       Provisions a trackside node per circuit on AWS
+docs/            Architecture notes
+dbt/             (Stage 4) cloud-side transformation and marts
+observability/   (Stage 5) Prometheus / Grafana / Loki configs
 ```
 
-## Getting started (current state)
+## Getting started (local)
 
-Right now, only the data-exploration and replay pieces exist.
+```powershell
+pip install fastf1 pandas pyarrow requests duckdb
 
-```bash
-pip install fastf1 pandas pyarrow requests
+# 1. Start the ingest service (writes Parquet under .\data\2024-monza-R\<channel>\)
+cd ingest
+go run . --session-id 2024-monza-R --data-dir ..\data --flush-interval 5s
+# (in a second terminal)
 
-# Pull one session and inspect its shape (channels, sample rate, size)
-python replay/explore_session.py
-
-# Simulate a live feed from a historical session
-python replay/replay_session.py --drivers VER HAM --speed 20 \
+# 2. Replay 3 laps of a historical session at 20x speed (sends car_data + laps)
+python replay\replay-session.py --drivers VER --lap-count 3 --speed 20 `
     --endpoint http://localhost:8080/ingest
+
+# 3. Query it
+python query\query-session.py --session-id 2024-monza-R `
+    --sql "SELECT lap_number, compound, tyre_life, sector1_seconds, sector2_seconds, sector3_seconds FROM laps"
 ```
 
-The Go ingest service that `replay_session.py` posts to doesn't exist yet —
-see the roadmap below.
+Or run the whole stack with `docker compose up`, or on a local Kubernetes
+cluster with kind and the `garage-stack/` Helm chart.
 
 ## Deploy to AWS (one trackside node per circuit)
 
@@ -176,7 +220,7 @@ planned for the resilience stage.
 - [x] Stage 1 — Local ingest pipeline + multi-lap support (Go service → Parquet → DuckDB queries)
 - [x] Stage 2 — Containerize + Helm chart
 - [x] Stage 3 — Terraform provisioning for trackside nodes (AWS, one workspace per circuit)
-- [ ] Stage 4 — Cloud sync worker + dbt marts
+- [ ] Stage 4 — Cloud sync worker (node → S3) + dbt marts on DuckDB (lap summaries, sector times, tyre stints). *Done so far: `laps` channel with sector times and tyre data.*
 - [ ] Stage 5 — Observability (Prometheus, Grafana, Loki)
 - [ ] Stage 6 — Resilience testing (kill the network, kill a pod, fill the disk)
 
