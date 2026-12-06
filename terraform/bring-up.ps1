@@ -5,8 +5,11 @@
 .EXAMPLE
   .\bring-up.ps1 -Circuit monza -SessionId 2024-monza-R
   .\bring-up.ps1 -Circuit monza -SessionId 2024-monza-R -AutoApprove
+  .\bring-up.ps1 -Circuit monza -SessionId 2024-monza-R -NoSync
 
 .NOTES
+  S3 sync is turned on automatically when terraform\shared has been applied
+  (plan: 14 to add instead of 13, the extra one being the S3 upload policy).
   To update the firewall after your home IP changes, re-run with the SAME -SessionId.
   A different -SessionId REPLACES the instance (data lost). Always review the plan.
   Written for Windows PowerShell 5.1 (no && / ?? operators).
@@ -21,7 +24,10 @@ param(
     [ValidatePattern('^[A-Za-z0-9._-]+$')]
     [string]$SessionId,
 
-    [switch]$AutoApprove
+    [switch]$AutoApprove,
+
+    # Skip the S3 sync worker even if terraform\shared has a bucket.
+    [switch]$NoSync
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,10 +66,24 @@ try {
     Write-Host "== Selecting workspace '$Circuit'"
     Invoke-Checked terraform @('workspace', 'select', '-or-create', $Circuit)
 
+    # S3 sync: use the shared telemetry bucket if terraform/shared has been
+    # applied; otherwise the node runs without the sync worker.
+    $syncBucket = ''
+    if ((-not $NoSync) -and (Test-Path (Join-Path $PSScriptRoot 'shared\terraform.tfstate'))) {
+        $syncBucket = (& terraform "-chdir=shared" output -raw bucket_name 2>$null)
+        if ($LASTEXITCODE -ne 0) { $syncBucket = '' }
+    }
+    if ($syncBucket) {
+        Write-Host "== S3 sync ON -> s3://$syncBucket/circuit=$Circuit/"
+    } else {
+        Write-Host "== S3 sync OFF (apply terraform\shared first to enable it, or -NoSync was given)"
+    }
+
     $applyArgs = @(
         'apply', '-input=false',
         "-var=allowed_cidr=$cidr",
-        "-var=session_id=$SessionId"
+        "-var=session_id=$SessionId",
+        "-var=sync_bucket=$syncBucket"
     )
     if ($AutoApprove) { $applyArgs += '-auto-approve' }
 

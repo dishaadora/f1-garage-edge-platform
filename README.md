@@ -131,8 +131,10 @@ FROM car_data c JOIN laps l USING (driver, lap_number) GROUP BY ALL ORDER BY 1;
 replay/          Python: session exploration + simulated live replay (car_data + laps)
 ingest/          Go: telemetry ingest service (writes local Parquet per channel)
 query/           DuckDB query API (query_api.py) and local CLI (query-session.py)
-garage-stack/    Helm chart for the trackside stack (ingest + query)
+sync/            Python: S3 sync worker (ships finished Parquet to S3)
+garage-stack/    Helm chart for the trackside stack (ingest + query + optional sync)
 terraform/       Provisions a trackside node per circuit on AWS
+terraform/shared Long-lived shared resources (the S3 telemetry bucket)
 docs/            Architecture notes
 dbt/             (Stage 4) cloud-side transformation and marts
 observability/   (Stage 5) Prometheus / Grafana / Loki configs
@@ -214,13 +216,75 @@ One request hit the replay's 1 s client timeout but was still stored: a
 timeout means *unknown*, not *failed*. Batching and idempotent event IDs are
 planned for the resilience stage.
 
+## Sync to S3 (Stage 4)
+
+A third container, the **sync worker** (`sync/`), ships each finished
+Parquet file from the node to Amazon S3. It never blocks ingest or queries:
+if the uplink is down, the node keeps working locally and the worker builds
+a backlog that it uploads once the link is back.
+
+```
+ingest ─▶ /data/garage-stack/<session>/<channel>/*.parquet ─▶ sync worker ──HTTPS──▶ S3
+                                     │                            (when the link is up)
+                                query (DuckDB)
+```
+
+**How it works**
+- Every 30 s it uploads finished `*.parquet` files, oldest first. Ingest's
+  `.tmp` files (still being written) are never picked up.
+- After S3 confirms an upload it writes a `<file>.parquet.synced` marker
+  next to the file. Re-uploading after a crash is harmless: files never
+  change after they're written, and the S3 key comes from the file name.
+- On failure it backs off exponentially (30 s → 60 s → … → 5 min) and logs
+  the backlog size.
+- S3 layout (Hive-style partitions, so DuckDB/dbt can filter by folder):
+  `s3://<bucket>/circuit=<circuit>/session=<session>/channel=<channel>/<file>.parquet`
+
+**Security**
+- No access keys anywhere. The worker uses the node's IAM role, and that
+  role can only **upload** (`s3:PutObject`), only under
+  `circuit=<its own circuit>/`. It can't read, list or delete, and one
+  circuit can't write into another's folder.
+- The bucket is private, encrypted (SSE-S3), and refuses non-HTTPS requests.
+- The node's metadata hop limit is 2 so a pod can fetch the role's
+  credentials (IMDSv2 still required).
+
+**Setup (once):** the bucket lives in `terraform/shared/`, a separate
+Terraform root, so tearing down circuits can never delete the synced data.
+
+```powershell
+cd terraform\shared
+terraform init
+terraform apply          # creates f1-garage-telemetry-<account-id>
+cd ..
+.\bring-up.ps1 -Circuit monza -SessionId 2024-monza-R   # now 14 to add: + the S3 upload policy
+```
+
+`bring-up.ps1` turns sync on automatically when the shared bucket exists
+(`-NoSync` skips it). The image is `ghcr.io/dishaadora/f1-sync`.
+
+**Why no "move to cheaper storage" lifecycle rule:** the files are small
+(KBs). S3 Standard-IA bills every object as at least 128 KB and
+Intelligent-Tiering doesn't tier objects under 128 KB, so a transition would
+*raise* the cost. Compacting small files into larger ones comes first; the
+bucket only has a rule to clean up abandoned multipart uploads.
+
+**Try it locally (no AWS):** `docker compose up` also starts an S3 mock
+(`adobe/s3mock`) and the sync worker; replay to `localhost:8080`, then list
+`http://localhost:9090/f1-garage-local?list-type=2`.
+
+**Verified locally (2026-12-06):** all finished files uploaded with
+byte-identical content and correct keys; `.tmp` files skipped; with S3
+stopped the worker kept a backlog and backed off, then drained it when S3
+returned. **Not yet run on AWS.**
+
 ## Roadmap
 
 - [x] Stage 0 — Data exploration (FastF1 session shape, channels, sample rate), Replay engine (simulated live telemetry feed)
 - [x] Stage 1 — Local ingest pipeline + multi-lap support (Go service → Parquet → DuckDB queries)
 - [x] Stage 2 — Containerize + Helm chart
 - [x] Stage 3 — Terraform provisioning for trackside nodes (AWS, one workspace per circuit)
-- [ ] Stage 4 — Cloud sync worker (node → S3) + dbt marts on DuckDB (lap summaries, sector times, tyre stints). *Done so far: `laps` channel with sector times and tyre data.*
+- [ ] Stage 4 — Cloud sync worker (node → S3) + dbt marts on DuckDB (lap summaries, sector times, tyre stints). *Done so far: `laps` channel with sector times and tyre data; S3 sync worker + bucket (verified locally, not yet on AWS). Next: dbt marts.*
 - [ ] Stage 5 — Observability (Prometheus, Grafana, Loki)
 - [ ] Stage 6 — Resilience testing (kill the network, kill a pod, fill the disk)
 

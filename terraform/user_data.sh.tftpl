@@ -68,6 +68,8 @@ mkdir -p /opt/garage
 git clone --depth 1 --branch "${repo_ref}" "${repo_url}" /opt/garage/repo
 
 # --- 5. Deploy the garage stack ---------------------------------------------
+# The sync worker (S3 upload) is enabled only when Terraform was given a
+# bucket; it gets AWS credentials from the node's IAM role, never from here.
 # pullPolicy Always: images now come from a real registry, so pick up the
 # latest pushed tag. No --wait: a slow image pull should not fail the boot
 # script, so check the pods separately.
@@ -79,7 +81,14 @@ helm upgrade --install garage-stack /opt/garage/repo/garage-stack \
   --set-string ingest.image.pullPolicy=Always \
   --set-string query.image.repository="${query_image}" \
   --set-string query.image.tag="${image_tag}" \
-  --set-string query.image.pullPolicy=Always
+  --set-string query.image.pullPolicy=Always \
+  --set sync.enabled=${sync_bucket != "" ? "true" : "false"} \
+  --set-string sync.bucket="${sync_bucket}" \
+  --set-string sync.circuit="${circuit}" \
+  --set-string sync.region="${aws_region}" \
+  --set-string sync.image.repository="${sync_image}" \
+  --set-string sync.image.tag="${image_tag}" \
+  --set-string sync.image.pullPolicy=Always
 
 k3s kubectl get pods -o wide || true
 

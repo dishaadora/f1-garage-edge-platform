@@ -142,6 +142,28 @@ resource "aws_iam_role_policy_attachment" "ssm_core" {
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 
+# S3 sync (Stage 4): only created when a bucket is given (bring-up.ps1 reads
+# it from terraform/shared). Least privilege: the node may only ADD files,
+# and only under its own circuit's prefix. It cannot read, list or delete
+# anything, and Monza's node cannot write into circuit=silverstone/.
+# (The role is named "ssm" for history; it is the node's only role.)
+resource "aws_iam_role_policy" "s3_sync" {
+  count = var.sync_bucket == "" ? 0 : 1
+
+  name = "${local.name}-s3-sync"
+  role = aws_iam_role.ssm.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid      = "UploadOwnCircuitOnly"
+      Effect   = "Allow"
+      Action   = ["s3:PutObject", "s3:AbortMultipartUpload"]
+      Resource = "arn:aws:s3:::${var.sync_bucket}/circuit=${local.circuit}/*"
+    }]
+  })
+}
+
 resource "aws_iam_instance_profile" "ssm" {
   name = "${local.name}-ssm-profile"
   role = aws_iam_role.ssm.name
@@ -164,8 +186,12 @@ resource "aws_instance" "node" {
     repo_ref     = var.repo_ref
     ingest_image = "${var.image_registry}/f1-ingest"
     query_image  = "${var.image_registry}/f1-query"
+    sync_image   = "${var.image_registry}/f1-sync"
     image_tag    = var.image_tag
     helm_version = var.helm_version
+    sync_bucket  = var.sync_bucket
+    circuit      = local.circuit
+    aws_region   = var.aws_region
   })
 
   # user_data only runs on first boot, so a changed script would silently do
@@ -174,9 +200,17 @@ resource "aws_instance" "node" {
   user_data_replace_on_change = true
 
   # IMDSv2 only: blocks the classic SSRF-to-instance-credentials attack.
+  #
+  # Hop limit 2: the sync worker runs in a pod, and the extra network hop
+  # from pod to node means IMDSv2's default limit of 1 would drop the token
+  # reply, leaving boto3 with no credentials. 2 is AWS's documented setting
+  # for containers. Tradeoff: every pod on the node can now reach the role's
+  # credentials, which is acceptable on a single-purpose node running only
+  # our three services.
   metadata_options {
-    http_endpoint = "enabled"
-    http_tokens   = "required"
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
   }
 
   root_block_device {
@@ -193,5 +227,6 @@ resource "aws_instance" "node" {
   }
 
   # The SSM role must be attached before boot or the agent can't register.
-  depends_on = [aws_iam_role_policy_attachment.ssm_core]
+  # The S3 policy too, so the sync worker's first upload isn't refused.
+  depends_on = [aws_iam_role_policy_attachment.ssm_core, aws_iam_role_policy.s3_sync]
 }

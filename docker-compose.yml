@@ -22,3 +22,33 @@ services:
       - ./ingest/data:/data:ro
     depends_on:
       - ingest
+
+  # --- Stage 4: S3 sync, tested locally against an S3 mock -----------------
+  # s3mock stands in for Amazon S3 so the sync worker can be exercised with
+  # no AWS account. (MinIO stopped publishing free Docker images in 2025.)
+  # Pinned to an exact version so the test setup doesn't change under us.
+  s3mock:
+    image: adobe/s3mock:5.2.3
+    environment:
+      # Created at startup; the real bucket comes from terraform/shared.
+      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: f1-garage-local
+    ports:
+      - "9090:9090"   # browse http://localhost:9090/f1-garage-local?list-type=2
+
+  sync:
+    build: ./sync
+    command: ["--data-dir", "/data", "--session-id", "2024-monza-R",
+              "--circuit", "local", "--bucket", "f1-garage-local",
+              "--interval", "10", "--region", "us-east-1",
+              "--endpoint-url", "http://s3mock:9090"]
+    environment:
+      # Dummy credentials: s3mock accepts anything. On AWS the node's IAM
+      # role is used instead and no keys exist anywhere.
+      AWS_ACCESS_KEY_ID: local-test
+      AWS_SECRET_ACCESS_KEY: local-test
+    volumes:
+      # Read-write: the worker writes a ".synced" marker next to each
+      # file it has uploaded.
+      - ./ingest/data:/data
+    depends_on:
+      - s3mock

@@ -28,6 +28,24 @@ query:
   port: 8000
   nodePort: 30081
 
+sync:
+  # Off by default so the chart still runs on kind / without AWS. The
+  # Terraform boot script turns it on and fills in bucket and circuit.
+  enabled: false
+  image:
+    repository: f1-sync
+    tag: latest
+    pullPolicy: IfNotPresent
+  # S3 bucket and the circuit name used as the first part of every key
+  # (circuit=<circuit>/session=<session>/channel=<channel>/<file>.parquet).
+  bucket: ""
+  circuit: ""
+  region: ""
+  intervalSeconds: 30
+  # Only for local testing against an S3-compatible mock.
+  endpointUrl: ""
+  extraEnv: []
+
 storage:
   # hostPath, not a PersistentVolumeClaim: this chart models ONE
   # physical trackside node, not a portable multi-node cluster -- the

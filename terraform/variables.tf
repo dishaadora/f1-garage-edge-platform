@@ -90,3 +90,15 @@ variable "helm_version" {
   type        = string
   default     = "v3.16.2"
 }
+
+variable "sync_bucket" {
+  description = "S3 bucket for the sync worker (output bucket_name of terraform/shared). Empty = sync disabled. bring-up.ps1 fills this in automatically."
+  type        = string
+  default     = ""
+
+  validation {
+    # Empty, or a valid S3 bucket name (it is also passed to helm --set-string).
+    condition     = var.sync_bucket == "" || can(regex("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", var.sync_bucket))
+    error_message = "sync_bucket must be empty or a valid S3 bucket name (lowercase letters, digits, '.', '-')."
+  }
+}

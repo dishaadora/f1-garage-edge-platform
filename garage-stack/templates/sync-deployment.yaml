@@ -1,0 +1,60 @@
+{{- if .Values.sync.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-sync
+  labels:
+    app: {{ .Release.Name }}-sync
+spec:
+  # One worker per node: two would race to upload the same files. That is
+  # harmless (uploads are idempotent) but wasteful.
+  replicas: 1
+  # Recreate, not RollingUpdate: during an upgrade the old and new worker
+  # would otherwise briefly run side by side.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-sync
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-sync
+    spec:
+      # Let the worker finish the file it is uploading on SIGTERM.
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: sync
+          image: "{{ .Values.sync.image.repository }}:{{ .Values.sync.image.tag }}"
+          imagePullPolicy: {{ .Values.sync.image.pullPolicy }}
+          args:
+            - "--data-dir=/data"
+            - "--session-id={{ .Values.session.id }}"
+            - "--circuit={{ required "sync.circuit is required when sync.enabled=true" .Values.sync.circuit }}"
+            - "--bucket={{ required "sync.bucket is required when sync.enabled=true" .Values.sync.bucket }}"
+            - "--interval={{ .Values.sync.intervalSeconds }}"
+            {{- with .Values.sync.region }}
+            - "--region={{ . }}"
+            {{- end }}
+            {{- with .Values.sync.endpointUrl }}
+            - "--endpoint-url={{ . }}"
+            {{- end }}
+          # No credentials here on purpose. On AWS, boto3 gets temporary
+          # credentials from the node's IAM role via the instance metadata
+          # service. For local testing against an S3 mock, set
+          # sync.extraEnv with dummy AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY.
+          {{- with .Values.sync.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            # Read-write (unlike query): the worker writes a ".synced"
+            # marker next to each uploaded file.
+            - name: garage-data
+              mountPath: /data
+      volumes:
+        - name: garage-data
+          hostPath:
+            path: {{ .Values.storage.hostPath }}
+            type: DirectoryOrCreate
+{{- end }}
