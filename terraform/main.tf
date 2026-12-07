@@ -181,17 +181,18 @@ resource "aws_instance" "node" {
   iam_instance_profile   = aws_iam_instance_profile.ssm.name
 
   user_data = templatefile("${path.module}/user_data.sh.tftpl", {
-    session_id   = var.session_id
-    repo_url     = var.repo_url
-    repo_ref     = var.repo_ref
-    ingest_image = "${var.image_registry}/f1-ingest"
-    query_image  = "${var.image_registry}/f1-query"
-    sync_image   = "${var.image_registry}/f1-sync"
-    image_tag    = var.image_tag
-    helm_version = var.helm_version
-    sync_bucket  = var.sync_bucket
-    circuit      = local.circuit
-    aws_region   = var.aws_region
+    session_id    = var.session_id
+    repo_url      = var.repo_url
+    repo_ref      = var.repo_ref
+    ingest_image  = "${var.image_registry}/f1-ingest"
+    query_image   = "${var.image_registry}/f1-query"
+    sync_image    = "${var.image_registry}/f1-sync"
+    image_tag     = var.image_tag
+    helm_version  = var.helm_version
+    sync_bucket   = var.sync_bucket
+    circuit       = local.circuit
+    aws_region    = var.aws_region
+    observability = var.observability
   })
 
   # user_data only runs on first boot, so a changed script would silently do

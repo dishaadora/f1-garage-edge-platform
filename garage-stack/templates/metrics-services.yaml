@@ -1,0 +1,26 @@
+{{- /*
+Internal-only Services for each component's /metrics port. Kept separate
+from the ingest/query NodePort Services on purpose: a port added to a
+NodePort Service gets a node port of its own, i.e. becomes reachable
+from outside the node. ClusterIP is reachable only inside the cluster,
+where Prometheus scrapes it.
+*/ -}}
+{{- $components := list (dict "name" "ingest" "port" .Values.ingest.metricsPort) (dict "name" "query" "port" .Values.query.metricsPort) }}
+{{- if .Values.sync.enabled }}
+{{- $components = append $components (dict "name" "sync" "port" .Values.sync.metricsPort) }}
+{{- end }}
+{{- range $components }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $.Release.Name }}-{{ .name }}-metrics
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ $.Release.Name }}-{{ .name }}
+  ports:
+    - name: metrics
+      port: {{ .port }}
+      targetPort: metrics
+{{- end }}

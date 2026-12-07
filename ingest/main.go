@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/parquet-go/parquet-go"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // event is the on-disk / in-memory shape of one telemetry sample.
@@ -153,11 +155,19 @@ const maxEventBytes = 64 << 10
 type buffer[T any] struct {
 	mu   sync.Mutex
 	rows []T
+	// size reports len(rows) as garage_ingest_buffered_rows. Updated
+	// under mu so it can never disagree with the buffer itself.
+	size prometheus.Gauge
+}
+
+func newBuffer[T any](channel string) *buffer[T] {
+	return &buffer[T]{size: bufferedRows.WithLabelValues(channel)}
 }
 
 func (b *buffer[T]) add(row T) {
 	b.mu.Lock()
 	b.rows = append(b.rows, row)
+	b.size.Set(float64(len(b.rows)))
 	b.mu.Unlock()
 }
 
@@ -168,6 +178,7 @@ func (b *buffer[T]) take() []T {
 	defer b.mu.Unlock()
 	rows := b.rows
 	b.rows = nil
+	b.size.Set(0)
 	return rows
 }
 
@@ -184,7 +195,7 @@ type server struct {
 	buffersMu sync.Mutex
 	buffers   map[string]*buffer[event]
 
-	laps buffer[lapEvent]
+	laps *buffer[lapEvent]
 }
 
 func newServer(sessionID, dataDir string) *server {
@@ -192,6 +203,7 @@ func newServer(sessionID, dataDir string) *server {
 		sessionID: sessionID,
 		dataDir:   dataDir,
 		buffers:   make(map[string]*buffer[event]),
+		laps:      newBuffer[lapEvent](lapsChannel),
 	}
 }
 
@@ -200,7 +212,7 @@ func (s *server) bufferFor(channel string) *buffer[event] {
 	defer s.buffersMu.Unlock()
 	b, ok := s.buffers[channel]
 	if !ok {
-		b = &buffer[event]{}
+		b = newBuffer[event](channel)
 		s.buffers[channel] = b
 	}
 	return b
@@ -217,6 +229,7 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxEventBytes))
 	if err != nil {
 		log.Printf("ingest: rejecting unreadable or oversized body: %v", err)
+		eventsTotal.WithLabelValues(channelUnknown, resultBadRequest).Inc()
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -228,16 +241,19 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		// down the service -- the same "fail soft" principle as the
 		// replay script's own send_event().
 		log.Printf("ingest: rejecting malformed event: %v", err)
+		eventsTotal.WithLabelValues(channelUnknown, resultBadRequest).Inc()
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
 
 	if head.Source == "" {
+		eventsTotal.WithLabelValues(channelUnknown, resultMissingSource).Inc()
 		http.Error(w, "missing source", http.StatusBadRequest)
 		return
 	}
 	if !knownChannels[head.Source] {
 		log.Printf("ingest: rejecting unknown source %.64q", head.Source)
+		eventsTotal.WithLabelValues(channelUnknown, resultUnknownSource).Inc()
 		http.Error(w, "unknown source", http.StatusBadRequest)
 		return
 	}
@@ -250,6 +266,7 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	var raw rawEvent
 	if err := json.Unmarshal(body, &raw); err != nil {
 		log.Printf("ingest: rejecting malformed %s event: %v", head.Source, err)
+		eventsTotal.WithLabelValues(head.Source, resultBadRequest).Inc()
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -269,6 +286,7 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.bufferFor(raw.Source).add(e)
+	eventsTotal.WithLabelValues(raw.Source, resultAccepted).Inc()
 	w.WriteHeader(http.StatusAccepted)
 }
 
@@ -276,10 +294,12 @@ func (s *server) ingestLap(w http.ResponseWriter, body []byte) {
 	var raw rawLapEvent
 	if err := json.Unmarshal(body, &raw); err != nil {
 		log.Printf("ingest: rejecting malformed laps event: %v", err)
+		eventsTotal.WithLabelValues(lapsChannel, resultBadRequest).Inc()
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
 	if raw.Driver == "" {
+		eventsTotal.WithLabelValues(lapsChannel, resultMissingDriver).Inc()
 		http.Error(w, "missing driver", http.StatusBadRequest)
 		return
 	}
@@ -312,6 +332,7 @@ func (s *server) ingestLap(w http.ResponseWriter, body []byte) {
 		IsAccurate:         raw.IsAccurate,
 		IngestedAtUnixMs:   time.Now().UnixMilli(),
 	})
+	eventsTotal.WithLabelValues(lapsChannel, resultAccepted).Inc()
 	w.WriteHeader(http.StatusAccepted)
 }
 
@@ -376,19 +397,34 @@ func flushRows[T any](s *server, channel string, toWrite []T) {
 		return
 	}
 
+	start := time.Now()
 	dir := filepath.Join(s.dataDir, s.sessionID, channel)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		log.Printf("flush: could not create dir %s: %v", dir, err)
+		flushFailed(channel, len(toWrite))
 		return
 	}
 
 	filename := filepath.Join(dir, fmt.Sprintf("%d.parquet", time.Now().UnixNano()))
 	if err := writeParquetFile(filename, toWrite); err != nil {
 		log.Printf("flush: write failed for %s: %v", filename, err)
+		flushFailed(channel, len(toWrite))
 		return
 	}
 
+	flushDuration.WithLabelValues(channel).Observe(time.Since(start).Seconds())
+	filesWritten.WithLabelValues(channel).Inc()
+	flushedRows.WithLabelValues(channel).Add(float64(len(toWrite)))
+	lastFlush.WithLabelValues(channel).SetToCurrentTime()
 	log.Printf("flush: wrote %d events to %s", len(toWrite), filename)
+}
+
+// flushFailed records a failed flush. The rows are not retried: they were
+// already taken out of the buffer. The dropped-rows counter makes that
+// loss visible instead of silent.
+func flushFailed(channel string, rows int) {
+	flushErrors.WithLabelValues(channel).Inc()
+	droppedRows.WithLabelValues(channel).Add(float64(rows))
 }
 
 func main() {
@@ -396,6 +432,7 @@ func main() {
 	sessionID := flag.String("session-id", "", "identifier for this session, e.g. 2024-monza-R (required)")
 	dataDir := flag.String("data-dir", "./data", "root directory for Parquet output")
 	flushInterval := flag.Duration("flush-interval", 10*time.Second, "how often to flush buffered events to disk")
+	metricsPort := flag.Int("metrics-port", 9101, "port for Prometheus /metrics (0 disables)")
 	flag.Parse()
 
 	if *sessionID == "" {
@@ -403,6 +440,20 @@ func main() {
 	}
 
 	srv := newServer(*sessionID, *dataDir)
+	initMetrics(*sessionID)
+
+	// Metrics on their own port: see metrics.go for why.
+	if *metricsPort != 0 {
+		metricsMux := http.NewServeMux()
+		metricsMux.Handle("/metrics", promhttp.Handler())
+		go func() {
+			addr := fmt.Sprintf(":%d", *metricsPort)
+			log.Printf("ingest: metrics on %s/metrics", addr)
+			if err := http.ListenAndServe(addr, metricsMux); err != nil {
+				log.Printf("ingest: metrics server stopped: %v", err)
+			}
+		}()
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ingest", srv.handleIngest)

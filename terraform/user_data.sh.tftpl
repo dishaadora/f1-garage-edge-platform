@@ -88,7 +88,7 @@ helm upgrade --install garage-stack /opt/garage/repo/garage-stack \
   --set-string sync.region="${aws_region}" \
   --set-string sync.image.repository="${sync_image}" \
   --set-string sync.image.tag="${image_tag}" \
-  --set-string sync.image.pullPolicy=Always
+  --set-string sync.image.pullPolicy=Always   --set observability.enabled=${observability ? "true" : "false"}
 
 k3s kubectl get pods -o wide || true
 

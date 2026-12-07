@@ -28,6 +28,10 @@ Credentials come from boto3's default chain: on AWS, the node's IAM role
 (via the instance metadata service); locally, AWS_* environment variables
 pointing at MinIO. No keys are ever baked into the image or the chart.
 
+Prometheus metrics (backlog, uploads, failures, time of last upload) are
+served on --metrics-port (default 9103), reachable only inside the cluster.
+During an uplink outage the backlog gauge rises, then drains on recovery.
+
 Usage:
     python sync_worker.py --data-dir /data --session-id 2024-monza-R \
         --circuit monza --bucket my-bucket [--interval 30] [--endpoint-url http://minio:9000]
@@ -38,17 +42,36 @@ import logging
 import re
 import signal
 import threading
+import time
 from pathlib import Path
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("sync")
 
 MARKER_SUFFIX = ".synced"
 MAX_BACKOFF_SECONDS = 300
+
+# --- Prometheus metrics ---------------------------------------------------
+BACKLOG = Gauge("garage_sync_backlog_files",
+                "Finished Parquet files not yet uploaded.")
+UPLOADED_FILES = Counter("garage_sync_uploaded_files_total",
+                         "Files uploaded to S3.")
+UPLOADED_BYTES = Counter("garage_sync_uploaded_bytes_total",
+                         "Bytes uploaded to S3.")
+UPLOAD_SECONDS = Histogram("garage_sync_upload_duration_seconds",
+                           "Time for one successful file upload.",
+                           buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30))
+FAILURES = Counter("garage_sync_upload_failures_total",
+                   "Passes that stopped on a failed upload.")
+CONSECUTIVE_FAILURES = Gauge("garage_sync_consecutive_failures",
+                             "Failed passes in a row; 0 when healthy.")
+LAST_UPLOAD = Gauge("garage_sync_last_upload_timestamp_seconds",
+                    "Unix time of the last successful upload (0 = none yet).")
 
 # Circuit/session/channel become parts of an S3 key; keep them to a safe
 # character set (the same one Terraform and the ingest allowlist use).
@@ -81,6 +104,7 @@ def sync_pass(s3, bucket: str, circuit: str, session_id: str,
     pointless. The caller backs off and the next pass resumes from the same
     oldest file."""
     files = pending_files(session_dir)
+    BACKLOG.set(len(files))
     uploaded = 0
     for path in files:
         if stop.is_set():
@@ -89,11 +113,17 @@ def sync_pass(s3, bucket: str, circuit: str, session_id: str,
             log.warning("skipping %s: unexpected channel folder name", path)
             continue
         key = s3_key(circuit, session_id, path)
+        start = time.perf_counter()
         s3.upload_file(str(path), bucket, key)
+        UPLOAD_SECONDS.observe(time.perf_counter() - start)
         # Marker only after S3 confirmed the upload. A crash between the
         # two lines means one harmless re-upload next pass.
         path.with_name(path.name + MARKER_SUFFIX).touch()
         uploaded += 1
+        UPLOADED_FILES.inc()
+        UPLOADED_BYTES.inc(path.stat().st_size)
+        LAST_UPLOAD.set_to_current_time()
+        BACKLOG.dec()
         log.info("uploaded s3://%s/%s", bucket, key)
     return uploaded, len(files) - uploaded
 
@@ -109,6 +139,8 @@ def main():
     parser.add_argument("--region", default=None, help="AWS region (default: boto3's own lookup).")
     parser.add_argument("--endpoint-url", default=None,
                         help="S3-compatible endpoint for local testing, e.g. http://minio:9000.")
+    parser.add_argument("--metrics-port", type=int, default=9103,
+                        help="Port for Prometheus /metrics (0 disables).")
     args = parser.parse_args()
 
     for name, value in (("circuit", args.circuit), ("session-id", args.session_id)):
@@ -131,6 +163,10 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
 
+    if args.metrics_port:
+        start_http_server(args.metrics_port)
+        log.info("sync: metrics on :%d/metrics", args.metrics_port)
+
     session_dir = Path(args.data_dir) / args.session_id
     log.info("sync: watching %s -> s3://%s/circuit=%s/session=%s/ every %ss",
              session_dir, args.bucket, args.circuit, args.session_id, args.interval)
@@ -143,13 +179,17 @@ def main():
             if uploaded or pending:
                 log.info("pass done: uploaded=%d pending=%d", uploaded, pending)
             failures = 0
+            CONSECUTIVE_FAILURES.set(0)
             wait = args.interval
         except (BotoCoreError, ClientError, OSError) as e:
             # Exponential backoff: 30s, 60s, 120s, ... capped at 5 min, so a
             # long outage doesn't spin, and a short one recovers quickly.
             failures += 1
+            FAILURES.inc()
+            CONSECUTIVE_FAILURES.set(failures)
             wait = min(args.interval * 2 ** failures, MAX_BACKOFF_SECONDS)
             backlog = len(pending_files(session_dir))
+            BACKLOG.set(backlog)
             log.warning("upload failed (%s); backlog=%d files; retrying in %.0fs",
                         e, backlog, wait)
         stop.wait(wait)

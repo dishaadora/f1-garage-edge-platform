@@ -14,6 +14,9 @@ ingest:
     pullPolicy: IfNotPresent
   port: 8080
   flushInterval: 5s
+  # Prometheus /metrics. Internal only: exposed through a ClusterIP
+  # Service, never the NodePort, so it can't be reached from outside.
+  metricsPort: 9101
   # NodePort, not LoadBalancer: no cloud load balancer or MetalLB
   # add-on needed -- fits a single-node trackside cluster with no
   # cloud dependency. 30080/30081 are in Kubernetes' default NodePort
@@ -27,6 +30,7 @@ query:
     pullPolicy: IfNotPresent
   port: 8000
   nodePort: 30081
+  metricsPort: 9102
 
 sync:
   # Off by default so the chart still runs on kind / without AWS. The
@@ -42,6 +46,7 @@ sync:
   circuit: ""
   region: ""
   intervalSeconds: 30
+  metricsPort: 9103
   # Only for local testing against an S3-compatible mock.
   endpointUrl: ""
   extraEnv: []
@@ -52,3 +57,43 @@ storage:
   # data is meant to live on that specific machine. Revisit this if
   # the architecture ever becomes multi-node.
   hostPath: /data/garage-stack
+
+# Stage 5: metrics, logs, dashboards and alerts, running on the node itself.
+# Small single-instance components instead of kube-prometheus-stack, which
+# needs well over 1 GB of RAM; the AWS node (t3.small) has 2 GB in total.
+observability:
+  enabled: false
+  # Shared by Prometheus, Loki and Grafana. emptyDir, not hostPath: the
+  # data survives container restarts but not pod deletion. That's fine
+  # for a node that lives one race weekend; the telemetry itself is
+  # what's kept (Parquet + S3).
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    retention: 2d
+    scrapeInterval: 15s
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {memory: 384Mi}
+  loki:
+    image: grafana/loki:3.7.11
+    retention: 48h
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {memory: 384Mi}
+  alloy:
+    image: grafana/alloy:v1.22.0
+    resources:
+      requests: {cpu: 25m, memory: 64Mi}
+      limits: {memory: 256Mi}
+  grafana:
+    image: grafana/grafana:13.3.2
+    # NodePort so the AWS node can be reached through an SSM port-forward
+    # (aws ssm start-session ... localhost:30300). The security group only
+    # opens 30080/30081, so Grafana is never reachable from the internet.
+    # Locally on kind: kubectl port-forward svc/<release>-grafana 3000:3000
+    service:
+      type: NodePort
+      nodePort: 30300
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {memory: 384Mi}

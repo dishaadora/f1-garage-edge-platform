@@ -6,10 +6,10 @@ FROM python:3.12-slim
 # real risk of build failures. slim avoids that entirely while still
 # being far smaller than the full python image.
 WORKDIR /app
-RUN pip install --no-cache-dir duckdb pandas pyarrow
+RUN pip install --no-cache-dir duckdb pandas pyarrow prometheus-client==0.26.*
 
 COPY query_api.py ./
 
-EXPOSE 8000
+EXPOSE 8000 9102
 ENTRYPOINT ["python", "query_api.py"]
 CMD ["--session-id", "default-session", "--data-dir", "/data", "--port", "8000"]

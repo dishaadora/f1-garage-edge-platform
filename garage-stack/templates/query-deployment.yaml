@@ -17,6 +17,7 @@ spec:
     metadata:
       labels:
         app: {{ .Release.Name }}-query
+        component: query
     spec:
       containers:
         - name: query
@@ -26,8 +27,11 @@ spec:
             - "--session-id={{ .Values.session.id }}"
             - "--data-dir=/data"
             - "--port={{ .Values.query.port }}"
+            - "--metrics-port={{ .Values.query.metricsPort }}"
           ports:
             - containerPort: {{ .Values.query.port }}
+            - name: metrics
+              containerPort: {{ .Values.query.metricsPort }}
           volumeMounts:
             - name: garage-data
               mountPath: /data

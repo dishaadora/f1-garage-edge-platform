@@ -19,6 +19,7 @@ spec:
     metadata:
       labels:
         app: {{ .Release.Name }}-ingest
+        component: ingest
     spec:
       containers:
         - name: ingest
@@ -28,8 +29,11 @@ spec:
             - "--session-id={{ .Values.session.id }}"
             - "--data-dir=/data"
             - "--flush-interval={{ .Values.ingest.flushInterval }}"
+            - "--metrics-port={{ .Values.ingest.metricsPort }}"
           ports:
             - containerPort: 8080
+            - name: metrics
+              containerPort: {{ .Values.ingest.metricsPort }}
           volumeMounts:
             - name: garage-data
               mountPath: /data

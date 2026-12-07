@@ -1,0 +1,63 @@
+# Prometheus alert rules for one trackside node.
+#
+# There is no Alertmanager yet, so these don't page anyone: firing alerts
+# show up in Prometheus (/alerts) and on the Grafana dashboard. Adding
+# Alertmanager (email/Slack) is the natural next step for a real team.
+groups:
+  - name: garage
+    rules:
+      - alert: GarageServiceDown
+        # up is set by Prometheus itself: 0 when a scrape fails, i.e. the
+        # service is crashed, restarting, or hung.
+        expr: up{job=~"ingest|query|sync"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.job }} is not answering (scrapes failing for 1m)"
+
+      - alert: TelemetryFeedStopped
+        # Data was flowing in the last 30 min but nothing for 2 min:
+        # the car-side feed or the network to the node dropped mid-session.
+        # (An idle node that never received data does not fire.)
+        expr: |
+          sum(increase(garage_ingest_events_total{result="accepted"}[30m])) > 0
+          and
+          sum(increase(garage_ingest_events_total{result="accepted"}[2m])) == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No telemetry accepted for 3+ minutes after data had been flowing"
+
+      - alert: IngestRejectingEvents
+        expr: |
+          sum(rate(garage_ingest_events_total{result!="accepted"}[5m]))
+            / sum(rate(garage_ingest_events_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5% of incoming events are being rejected"
+
+      - alert: IngestFlushFailing
+        # A failed flush loses that buffer's rows (see dropped_rows).
+        expr: increase(garage_ingest_flush_errors_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Parquet flush failing for {{ $labels.channel }}; rows are being dropped"
+
+      - alert: SyncStalled
+        # Files are waiting and nothing has uploaded for 5 min: the uplink
+        # or S3 is down. Data is safe on the node; this is about how stale
+        # the cloud copy is getting.
+        expr: |
+          garage_sync_backlog_files > 0
+          and
+          (time() - garage_sync_last_upload_timestamp_seconds) > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "S3 sync stalled: {{ $value }} files waiting"

@@ -20,6 +20,7 @@ spec:
     metadata:
       labels:
         app: {{ .Release.Name }}-sync
+        component: sync
     spec:
       # Let the worker finish the file it is uploading on SIGTERM.
       terminationGracePeriodSeconds: 60
@@ -33,6 +34,7 @@ spec:
             - "--circuit={{ required "sync.circuit is required when sync.enabled=true" .Values.sync.circuit }}"
             - "--bucket={{ required "sync.bucket is required when sync.enabled=true" .Values.sync.bucket }}"
             - "--interval={{ .Values.sync.intervalSeconds }}"
+            - "--metrics-port={{ .Values.sync.metricsPort }}"
             {{- with .Values.sync.region }}
             - "--region={{ . }}"
             {{- end }}
@@ -47,6 +49,9 @@ spec:
           env:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.sync.metricsPort }}
           volumeMounts:
             # Read-write (unlike query): the worker writes a ".synced"
             # marker next to each uploaded file.

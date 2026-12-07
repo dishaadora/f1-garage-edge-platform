@@ -28,6 +28,11 @@ output "ssm_command" {
   value       = "aws ssm start-session --target ${aws_instance.node.id} --region ${var.aws_region} --profile ${var.aws_profile}"
 }
 
+output "grafana_tunnel" {
+  description = "Forward Grafana to http://localhost:3000 over SSM (port 30300 is NOT open in the security group)."
+  value       = var.observability ? "aws ssm start-session --target ${aws_instance.node.id} --document-name AWS-StartPortForwardingSession --parameters portNumber=30300,localPortNumber=3000 --region ${var.aws_region} --profile ${var.aws_profile}" : "observability disabled"
+}
+
 output "bootstrap_log" {
   description = "Run inside the SSM session to follow the boot script."
   value       = "sudo tail -f /var/log/garage-bootstrap.log"

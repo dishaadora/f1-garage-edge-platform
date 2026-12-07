@@ -1,0 +1,160 @@
+{{- if .Values.observability.enabled }}
+{{- $o := .Values.observability }}
+{{- $config := printf `
+// Grafana Alloy: tails the logs of every pod in this namespace through the
+// Kubernetes API and pushes them to Loki. (Alloy replaces Promtail, which
+// reached end of life in 2026.)
+//
+// Reading logs through the API rather than mounting the node's
+// /var/log/pods means Alloy needs no host access and no root, just the
+// namespaced read permissions in the Role below.
+
+discovery.kubernetes "pods" {
+  role = "pod"
+  namespaces {
+    own_namespace = true
+  }
+}
+
+// Turn Kubernetes metadata into Loki labels. Few, low-variety labels on
+// purpose: Loki indexes labels, not log text, and many distinct label
+// values slow it down. "component" (ingest, query, sync, ...) is what
+// dashboards filter on.
+discovery.relabel "pods" {
+  targets = discovery.kubernetes.pods.targets
+  rule {
+    source_labels = ["__meta_kubernetes_namespace"]
+    target_label  = "namespace"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_label_component"]
+    target_label  = "component"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_name"]
+    target_label  = "pod"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_container_name"]
+    target_label  = "container"
+  }
+}
+
+loki.source.kubernetes "pods" {
+  targets    = discovery.relabel.pods.output
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://%s-loki:3100/loki/api/v1/push"
+  }
+  external_labels = {
+    session = %q,
+  }
+}
+` .Release.Name .Values.session.id }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Release.Name }}-alloy
+---
+# Role, not ClusterRole: Alloy can read pods and their logs in this
+# namespace only. Least privilege: nothing cluster-wide, no secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-alloy
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-alloy
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}-alloy
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-alloy
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-alloy
+data:
+  config.alloy: |
+{{ $config | trim | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-alloy
+  labels:
+    app: {{ .Release.Name }}-alloy
+spec:
+  # Exactly one: two would ship every log line twice.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-alloy
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-alloy
+        component: alloy
+      annotations:
+        checksum/config: {{ $config | sha256sum | trunc 16 }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}-alloy
+      containers:
+        - name: alloy
+          image: {{ $o.alloy.image }}
+          args:
+            - run
+            - /etc/alloy/config.alloy
+            - --server.http.listen-addr=0.0.0.0:12345
+            - --storage.path=/var/lib/alloy
+            - --disable-reporting
+          ports:
+            - name: http
+              containerPort: 12345
+          readinessProbe:
+            httpGet: {path: /-/ready, port: http}
+          resources:
+            {{- toYaml $o.alloy.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alloy
+            - name: data
+              mountPath: /var/lib/alloy
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-alloy
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-alloy
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ .Release.Name }}-alloy
+  ports:
+    - name: http
+      port: 12345
+      targetPort: http
+{{- end }}

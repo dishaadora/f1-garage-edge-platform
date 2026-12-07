@@ -102,3 +102,9 @@ variable "sync_bucket" {
     error_message = "sync_bucket must be empty or a valid S3 bucket name (lowercase letters, digits, '.', '-')."
   }
 }
+
+variable "observability" {
+  description = "Run Prometheus, Loki, Alloy and Grafana on the node (Stage 5). Grafana is reached through an SSM port-forward, never a public port."
+  type        = bool
+  default     = true
+}

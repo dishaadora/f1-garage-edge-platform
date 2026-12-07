@@ -1,0 +1,75 @@
+{{- if .Values.observability.enabled }}
+{{- $o := .Values.observability }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-prometheus
+data:
+  prometheus.yml: |
+{{ include "garage-stack.prometheusConfig" . | indent 4 }}
+  alerts.yml: |
+{{ .Files.Get "files/alerts.yml" | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-prometheus
+  labels:
+    app: {{ .Release.Name }}-prometheus
+spec:
+  replicas: 1
+  # Recreate: two Prometheus pods must not share one data directory.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-prometheus
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-prometheus
+        component: prometheus
+      annotations:
+        # Restart the pod when the config or rules change on helm upgrade.
+        checksum/config: {{ printf "%s%s" (include "garage-stack.prometheusConfig" .) (.Files.Get "files/alerts.yml") | sha256sum | trunc 16 }}
+    spec:
+      containers:
+        - name: prometheus
+          image: {{ $o.prometheus.image }}
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time={{ $o.prometheus.retention }}
+          ports:
+            - name: http
+              containerPort: 9090
+          readinessProbe:
+            httpGet: {path: /-/ready, port: http}
+          resources:
+            {{- toYaml $o.prometheus.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+            - name: data
+              mountPath: /prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-prometheus
+        - name: data
+          emptyDir:
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-prometheus
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ .Release.Name }}-prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http
+{{- end }}

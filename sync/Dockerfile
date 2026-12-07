@@ -4,7 +4,7 @@
 FROM python:3.12-slim
 
 WORKDIR /app
-RUN pip install --no-cache-dir boto3==1.40.*
+RUN pip install --no-cache-dir boto3==1.40.* prometheus-client==0.26.*
 
 COPY sync_worker.py ./
 
