@@ -25,15 +25,47 @@ Usage:
 """
 
 import argparse
+import datetime
+import decimal
 import json
 import logging
+import math
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import duckdb
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("query_api")
+
+
+def to_json_value(value):
+    """Convert one DuckDB result value into something json.dumps accepts.
+
+    DuckDB returns plain Python types for most columns, but SQL can also
+    produce lists (list()/array_agg), structs, maps, dates, timestamps,
+    intervals, decimals and UUIDs, none of which json.dumps handles. NaN
+    and infinity floats are also not valid JSON, so they become null."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, datetime.timedelta):
+        return value.total_seconds()
+    if isinstance(value, (list, tuple)):
+        return [to_json_value(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): to_json_value(v) for k, v in value.items()}
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    return str(value)  # last resort: never fail the whole response on one cell
 
 
 # Channels exposed as SQL views. Each has its own schema and folder:
@@ -104,7 +136,9 @@ class QueryHandler(BaseHTTPRequestHandler):
             return bool(cls.views_created)
 
     def _send_json(self, status: int, payload: dict):
-        body = json.dumps(payload).encode("utf-8")
+        # allow_nan=False: emit strictly valid JSON (to_json_value has
+        # already turned NaN/inf into null).
+        body = json.dumps(payload, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -136,7 +170,13 @@ class QueryHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            df = self.db_connection.cursor().execute(sql).fetchdf()
+            # fetchall() (not fetchdf()): plain Python values per cell. A
+            # pandas DataFrame turns NULLs into NaN and lists into numpy
+            # arrays, which broke JSON encoding and killed the request
+            # with no reply (found on AWS with a list() query).
+            cur = self.db_connection.cursor().execute(sql)
+            columns = [d[0] for d in cur.description] if cur.description else []
+            rows = [[to_json_value(v) for v in row] for row in cur.fetchall()]
         except Exception as e:
             # Fail soft, same principle as the Go ingest service: a bad
             # query (typo, unknown column) shouldn't take the service
@@ -146,9 +186,9 @@ class QueryHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(200, {
-            "columns": list(df.columns),
-            "rows": df.values.tolist(),
-            "row_count": len(df),
+            "columns": columns,
+            "rows": rows,
+            "row_count": len(rows),
         })
 
     def log_message(self, fmt, *args):

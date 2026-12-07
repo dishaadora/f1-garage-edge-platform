@@ -276,7 +276,22 @@ bucket only has a rule to clean up abandoned multipart uploads.
 **Verified locally (2026-12-06):** all finished files uploaded with
 byte-identical content and correct keys; `.tmp` files skipped; with S3
 stopped the worker kept a backlog and backed off, then drained it when S3
-returned. **Not yet run on AWS.**
+returned.
+
+**Verified on AWS (2026-12-06, Sydney):**
+- Shared bucket applied (5 resources); Monza node with sync (14 resources).
+  A 1-lap replay landed in S3 under `circuit=monza/session=2024-monza-R/`
+  within one sync interval, using only the node's IAM role from inside a pod.
+- Permission boundary, tested from the node: upload under `circuit=monza/`
+  allowed; upload under `circuit=silverstone/`, list, read and delete all
+  `AccessDenied`.
+- Simulated uplink outage (an iptables rule blocking only the pods' outbound
+  HTTPS): ingest and queries kept working, the worker backed off 60 s → 120 s
+  with a backlog of 27 files, and uploaded all 27 on the first retry after
+  the link returned. 0 files lost.
+- After `tear-down.ps1`, the bucket still held all 55 objects.
+- Files average ~3 KB (one per channel per 5 s flush): compaction is the
+  next cost/performance step.
 
 ## Roadmap
 
@@ -284,7 +299,7 @@ returned. **Not yet run on AWS.**
 - [x] Stage 1 — Local ingest pipeline + multi-lap support (Go service → Parquet → DuckDB queries)
 - [x] Stage 2 — Containerize + Helm chart
 - [x] Stage 3 — Terraform provisioning for trackside nodes (AWS, one workspace per circuit)
-- [ ] Stage 4 — Cloud sync worker (node → S3) + dbt marts on DuckDB (lap summaries, sector times, tyre stints). *Done so far: `laps` channel with sector times and tyre data; S3 sync worker + bucket (verified locally, not yet on AWS). Next: dbt marts.*
+- [ ] Stage 4 — Cloud sync worker (node → S3) + dbt marts on DuckDB (lap summaries, sector times, tyre stints). *Done so far: `laps` channel with sector times and tyre data; S3 sync worker + bucket (verified on AWS, including an outage test). Next: dbt marts.*
 - [ ] Stage 5 — Observability (Prometheus, Grafana, Loki)
 - [ ] Stage 6 — Resilience testing (kill the network, kill a pod, fill the disk)
 
