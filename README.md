@@ -39,8 +39,8 @@ A reproducible "garage in a box" stack:
   retry logic for a flaky uplink
 - **dbt** (on DuckDB, via `dbt-duckdb`) builds season-wide analytics marts
   (lap summaries, sector times, tyre stints) from the synced data
-- **Prometheus + Grafana** monitor the garage rig itself — ingest lag, disk,
-  sync backlog
+- **Prometheus + Grafana** monitor the garage rig itself — event rates,
+  buffered rows, flush latency, S3 sync backlog, alerts
 - **Loki** holds logs for debugging a failed session after the fact
 
 ## A note on the data (read this first)
@@ -71,7 +71,7 @@ plainly here rather than left for a reviewer to discover.
  │   S3 (raw Parquet)  ──▶  dbt on DuckDB  ──▶  season-wide marts (Parquet)      │
  └────────────────────────────────────────────────────────────────────────────────┘
 
- Observability (both sides): Prometheus ── Grafana ── Loki
+ Observability (on each node): Prometheus ── Loki (via Alloy) ── Grafana
  Provisioning: Terraform (nodes) + Helm (services), same chart at every circuit
 ```
 
@@ -123,7 +123,7 @@ FROM car_data c JOIN laps l USING (driver, lap_number) GROUP BY ALL ORDER BY 1;
 | Local storage / query | Parquet, DuckDB |
 | Cloud data | Amazon S3, dbt (`dbt-duckdb`) |
 | Infra | Terraform, Helm, Kubernetes (k3s, kind), Docker, AWS (EC2, VPC, IAM, SSM), GHCR |
-| Observability | Prometheus, Grafana, Loki |
+| Observability | Prometheus (client_golang, prometheus_client), Grafana, Loki, Grafana Alloy |
 
 ## Repo structure
 
@@ -132,12 +132,12 @@ replay/          Python: session exploration + simulated live replay (car_data +
 ingest/          Go: telemetry ingest service (writes local Parquet per channel)
 query/           DuckDB query API (query_api.py) and local CLI (query-session.py)
 sync/            Python: S3 sync worker (ships finished Parquet to S3)
-garage-stack/    Helm chart for the trackside stack (ingest + query + optional sync)
+garage-stack/    Helm chart for the trackside stack (ingest + query + optional sync
+                 + optional observability; alert rules and dashboards in files/)
 terraform/       Provisions a trackside node per circuit on AWS
 terraform/shared Long-lived shared resources (the S3 telemetry bucket)
 docs/            Architecture notes
 dbt/             dbt-duckdb project: staging models + marts over the synced Parquet
-observability/   (Stage 5) Prometheus / Grafana / Loki configs
 ```
 
 ## Getting started (local)
@@ -370,6 +370,93 @@ local copy (1,008 laps, 20 drivers, 4,917 telemetry samples) and directly
 against the S3 bucket. The results match the real race: Leclerc won on a
 one-stop (MEDIUM > HARD), ahead of the two-stopping McLarens.
 
+## Observability (Stage 5)
+
+![Grafana "Garage node" dashboard during a replay: event rate, rows buffered, S3 backlog, flush duration](docs/images/observability.png)
+
+Every node watches itself, so a failed session can be diagnosed on the
+spot or afterwards, with no cloud dependency:
+
+```
+ingest :9101 ┐                                ┌─ alert rules (5)
+query  :9102 ├─▶ Prometheus (scrape 15 s) ───┤
+sync   :9103 ┘                                └─▶ Grafana  ◀── Loki ◀── Alloy ◀── pod logs
+```
+
+**What each service reports**
+| Service | Metrics | The question they answer |
+|---|---|---|
+| ingest (Go, `client_golang`) | events by channel and result, rows buffered, flush duration, files and rows written, flush errors, dropped rows | Is data arriving, piling up in memory, reaching disk? |
+| sync (`prometheus_client`) | backlog files, uploads, bytes, upload duration, failed passes, last upload time | How stale is the cloud copy? Is the uplink down? |
+| query (`prometheus_client`) | requests by status, latency histogram, rows returned, which views are ready | Are queries working and fast? |
+
+**Alerts** (`garage-stack/files/alerts.yml`): `GarageServiceDown`,
+`TelemetryFeedStopped`, `IngestRejectingEvents`, `IngestFlushFailing`,
+`SyncStalled`. They show in Prometheus and on the dashboard. There's no
+Alertmanager yet, so they don't notify anyone; that's the next step for a
+real team.
+
+**Design choices**
+- **Small single-instance components, not `kube-prometheus-stack`.** That
+  chart needs over 1 GB of RAM; the AWS node (t3.small) has 2 GB in
+  total. Measured peak for the whole stack: about 820 MB (below).
+- **Metrics on separate, internal-only ports.** Ingest and query are
+  NodePorts reachable from outside; their `/metrics` ports have ClusterIP
+  Services, reachable only inside the cluster.
+- **Bounded labels.** A rejected event's unknown `source` is counted under
+  `channel="unknown"`, never as its own label value, so a bad client can't
+  create unlimited time series.
+- **Logs through the Kubernetes API.** Alloy needs only a namespaced Role
+  (read pods and pod logs) instead of root and host mounts. Alloy replaces
+  Promtail, which reached end of life.
+- **Dashboards and data sources as code.** Provisioned from
+  `garage-stack/files/`, so every node gets the same dashboard and changes
+  go through git.
+- **Grafana is never public.** Anonymous users can view but not edit
+  (editing returns 403). The admin password is generated by Helm into a
+  Secret, not stored in git. On AWS it's reached through an SSM
+  port-forward; port 30300 is not in the security group.
+- **emptyDir storage.** Metrics and logs survive container restarts but
+  not pod deletion. That's acceptable for a node that lives one race
+  weekend; the telemetry itself (Parquet + S3) is what's kept.
+
+**Run it on kind**
+
+```powershell
+helm upgrade --install garage-stack .\garage-stack --set observability.enabled=true
+kubectl port-forward svc/garage-stack-grafana 3000:3000    # http://localhost:3000
+# admin password (only needed to edit):
+kubectl get secret garage-stack-grafana -o jsonpath="{.data.admin-password}"   # base64
+```
+
+On AWS, `terraform output grafana_tunnel` prints the SSM port-forward
+command (observability is on by default; `-var observability=false` turns
+it off).
+
+**Verified on kind (2026-12-07)**
+- All 7 scrape targets up; all 5 rules valid (`promtool`); Loki and Alloy
+  configs validated by their own tools before deploying.
+- Replayed 3,949 events (3 drivers' telemetry plus laps). Every dashboard
+  query returns data, and Loki receives logs from all components.
+- Every alert was triggered on purpose:
+  - query API scaled to 0 → `GarageServiceDown` fired after about 1 min
+    and cleared on restore;
+  - replay ended → `TelemetryFeedStopped` fired after about 3 min;
+  - S3 endpoint down → backlog rose to 23 files, 5 failed passes with
+    backoff, `SyncStalled` fired after 10 min. On restore, all 23 uploaded
+    in one pass, the backlog returned to 0 and the alert cleared.
+- Peak memory over 30 min: Grafana 262 MB, Loki 132, Prometheus 111,
+  ingest 110, Alloy 84, query 82, sync 44 (total about 820 MB). No
+  restarts or out-of-memory kills.
+- **Found by the dashboard:** Parquet flushes on kind take 0.25 to 1 s
+  (some over 16 s under replay load). The same code natively on Windows
+  takes about 25 ms per flush. The likely cause is disk syncs (`fsync`)
+  inside Docker Desktop's VM, not the code; ingest takes the rows out of
+  the buffer before writing, so slow writes never delay incoming events.
+  The AWS run will show the number on a real EBS disk.
+- Not yet run on AWS: the fit beside k3s on a t3.small still has to be
+  confirmed there.
+
 ## Roadmap
 
 - [x] Stage 0 — Data exploration (FastF1 session shape, channels, sample rate), Replay engine (simulated live telemetry feed)
@@ -377,7 +464,7 @@ one-stop (MEDIUM > HARD), ahead of the two-stopping McLarens.
 - [x] Stage 2 — Containerize + Helm chart
 - [x] Stage 3 — Terraform provisioning for trackside nodes (AWS, one workspace per circuit)
 - [x] Stage 4 — Cloud sync worker (node → S3) + dbt marts on DuckDB (lap summaries, sector times, tyre stints). Sync verified on AWS including an outage test; dbt verified locally and against S3. *Follow-up: compact small Parquet files.*
-- [ ] Stage 5 — Observability (Prometheus, Grafana, Loki)
+- [ ] Stage 5 — Observability (Prometheus, Grafana, Loki). *Built and verified on kind, including every alert; AWS run pending.*
 - [ ] Stage 6 — Resilience testing (kill the network, kill a pod, fill the disk)
 
 ## License
