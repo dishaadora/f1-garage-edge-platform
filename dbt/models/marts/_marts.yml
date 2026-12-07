@@ -1,0 +1,57 @@
+version: 2
+
+models:
+  - name: fct_laps
+    description: >
+      Lap summaries. One row per (circuit, session, driver, lap): lap and
+      sector times, tyre, stint, position, gap to the driver's best
+      representative lap, and the lap's telemetry summary (NULL where no
+      telemetry was ingested for that lap).
+    columns:
+      - name: lap_id
+        data_tests: [unique, not_null]
+      - name: gap_to_driver_best_seconds
+        description: "lap_time - driver's best representative lap. 0 on the best lap."
+
+  - name: fct_sector_times
+    description: >
+      One row per (circuit, session, driver, lap, sector) with the driver's
+      and the session's best for that sector (representative laps only).
+    columns:
+      - name: sector_id
+        data_tests: [unique, not_null]
+      - name: lap_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('fct_laps')
+                field: lap_id
+      - name: sector
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3]
+                quote: false
+
+  - name: fct_tyre_stints
+    description: >
+      One row per (circuit, session, driver, stint): compound, laps run,
+      median representative pace, and degradation in seconds per lap of
+      tyre age. Fuel burn hides part of tyre wear, so degradation is
+      understated; compare stints with each other rather than reading it as
+      an absolute number.
+    columns:
+      - name: stint_id
+        data_tests: [unique, not_null]
+      - name: compounds_seen
+        description: "Distinct compounds within the stint. Must be 1 (tested)."
+
+  - name: mart_driver_session_summary
+    description: >
+      One headline row per driver per session: best lap, theoretical best
+      (best S1 + S2 + S3), the gap between them, final position and tyre
+      strategy.
+    columns:
+      - name: driver
+        data_tests: [not_null]

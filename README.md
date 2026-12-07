@@ -136,7 +136,7 @@ garage-stack/    Helm chart for the trackside stack (ingest + query + optional s
 terraform/       Provisions a trackside node per circuit on AWS
 terraform/shared Long-lived shared resources (the S3 telemetry bucket)
 docs/            Architecture notes
-dbt/             (Stage 4) cloud-side transformation and marts
+dbt/             dbt-duckdb project: staging models + marts over the synced Parquet
 observability/   (Stage 5) Prometheus / Grafana / Loki configs
 ```
 
@@ -293,13 +293,90 @@ returned.
 - Files average ~3 KB (one per channel per 5 s flush): compaction is the
   next cost/performance step.
 
+## Analytics with dbt (Stage 4)
+
+`dbt/` turns the raw Parquet (in S3, or a local copy) into tested,
+season-wide tables, using **dbt-duckdb**: DuckDB reads Parquet straight
+from S3, so there is no warehouse to run or pay for.
+
+```
+raw Parquet  circuit=*/session=*/channel=*/        (S3 bucket, or dbt/raw/)
+  └─ staging (views)       stg_laps, stg_car_data       clean, typed, de-duplicated, flagged
+      └─ intermediate      int_lap_telemetry            telemetry summarised per lap
+          └─ marts (tables)
+               fct_laps                      lap summaries + telemetry + gap to driver's best
+               fct_sector_times              one row per sector, with driver and session bests
+               fct_tyre_stints               compound, laps, median pace, degradation per lap
+               mart_driver_session_summary   best vs theoretical best lap, tyre strategy
+```
+
+**Design choices**
+- **Hive partitions make every model season-wide.** Reading
+  `circuit=*/session=*/channel=laps/*.parquet` with `hive_partitioning`
+  turns folder names into `circuit` and `session` columns, so a new
+  circuit's data appears as new rows with no model changes.
+- **Duplicate removal in staging.** Delivery is at-least-once (a replay
+  retry or re-run can send the same event twice), so staging keeps one copy
+  per lap and per sample. Verified: 2 duplicate laps and 680 duplicate
+  samples in the dev data were removed.
+- **`is_representative` laps:** accurately timed, not deleted, green flag
+  throughout, not an in/out lap. Every pace metric uses only these, so
+  safety-car and pit laps don't distort averages.
+- **Degradation is honest about fuel.** The slope of lap time against tyre
+  age understates tyre wear because the car gets lighter as fuel burns, so
+  it can even be negative. It's documented as a comparison metric, with a
+  flag when a stint has fewer than 5 clean laps.
+- **No secrets in `profiles.yml`.** S3 is read through DuckDB's AWS
+  credential chain using the `garage` CLI profile.
+
+**Tests (25, all passing):** unique/not-null keys, accepted tyre compounds,
+sector → lap relationships, plus custom checks that S1+S2+S3 equals the lap
+time (±0.01 s), times are positive, and each stint is one compound, has
+consecutive laps and doesn't overlap another stint.
+
+**Run it**
+
+```powershell
+cd dbt
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+
+# Option A: local copy (offline, repeatable)
+python load_raw.py --from ..\ingest\data --circuit monza          # from a local ingest run
+aws s3 sync s3://<bucket> raw/ --profile garage --exclude "*" --include "circuit=*"   # and/or mirror S3
+.\.venv\Scripts\dbt build
+
+# Option B: read the bucket directly
+$env:F1_RAW_ROOT = "s3://<bucket>"; .\.venv\Scripts\dbt build
+
+.\.venv\Scripts\dbt docs generate; .\.venv\Scripts\dbt docs serve   # catalogue + lineage graph
+```
+
+Marts land in `dbt/f1_garage.duckdb`. The mart **tables** can be queried
+with no AWS credentials; the staging **views** read raw files on every
+query, so in S3 mode they need the credential chain.
+
+**Dev data:** a full race through AWS would take hours (one event per
+request, ~280 ms each to Sydney), so the replay has `--channels laps` and
+`--drivers ALL`: the whole 2024 Monza race's lap timing for all 20 drivers
+is ~1,000 events, about 30 s through a local ingest:
+
+```powershell
+python replay\replay-session.py --drivers ALL --lap-count 0 --channels laps --speed 1000
+```
+
+**Verified (2026-12-07):** `dbt build` passes (7 models, 25 tests) on the
+local copy (1,008 laps, 20 drivers, 4,917 telemetry samples) and directly
+against the S3 bucket. The results match the real race: Leclerc won on a
+one-stop (MEDIUM > HARD), ahead of the two-stopping McLarens.
+
 ## Roadmap
 
 - [x] Stage 0 — Data exploration (FastF1 session shape, channels, sample rate), Replay engine (simulated live telemetry feed)
 - [x] Stage 1 — Local ingest pipeline + multi-lap support (Go service → Parquet → DuckDB queries)
 - [x] Stage 2 — Containerize + Helm chart
 - [x] Stage 3 — Terraform provisioning for trackside nodes (AWS, one workspace per circuit)
-- [ ] Stage 4 — Cloud sync worker (node → S3) + dbt marts on DuckDB (lap summaries, sector times, tyre stints). *Done so far: `laps` channel with sector times and tyre data; S3 sync worker + bucket (verified on AWS, including an outage test). Next: dbt marts.*
+- [x] Stage 4 — Cloud sync worker (node → S3) + dbt marts on DuckDB (lap summaries, sector times, tyre stints). Sync verified on AWS including an outage test; dbt verified locally and against S3. *Follow-up: compact small Parquet files.*
 - [ ] Stage 5 — Observability (Prometheus, Grafana, Loki)
 - [ ] Stage 6 — Resilience testing (kill the network, kill a pod, fill the disk)
 

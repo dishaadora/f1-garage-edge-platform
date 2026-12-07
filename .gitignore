@@ -43,3 +43,13 @@ kind.exe
 ARCHITECTURE.md
 CLAUDE.md
 
+
+# --- dbt (local only) ---
+dbt/.venv/
+dbt/raw/
+dbt/target/
+dbt/logs/
+dbt/dbt_packages/
+dbt/.user.yml
+dbt/*.duckdb
+dbt/*.duckdb.wal

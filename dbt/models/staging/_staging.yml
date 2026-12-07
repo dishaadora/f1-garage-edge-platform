@@ -1,0 +1,45 @@
+version: 2
+
+models:
+  - name: stg_laps
+    description: >
+      One row per completed lap (circuit, session, driver, lap), read from the
+      "laps" channel. Duplicates from at-least-once delivery are removed,
+      keeping the latest-ingested copy. Adds pit, flag and representative-lap
+      flags.
+    columns:
+      - name: lap_id
+        description: "circuit|session|driver|lap"
+        data_tests: [unique, not_null]
+      - name: circuit
+        data_tests: [not_null]
+      - name: session_id
+        data_tests: [not_null]
+      - name: driver
+        data_tests: [not_null]
+      - name: lap_number
+        data_tests: [not_null]
+      - name: compound
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [SOFT, MEDIUM, HARD, INTERMEDIATE, WET, UNKNOWN, TEST_UNKNOWN]
+      - name: is_representative
+        description: >
+          Accurately timed, not deleted, green flag throughout, not an in/out
+          lap. Use this to filter any pace comparison.
+        data_tests: [not_null]
+
+  - name: stg_car_data
+    description: >
+      One row per telemetry sample (~4 Hz per car) from the "car_data"
+      channel, de-duplicated on (circuit, session, driver, session time).
+    columns:
+      - name: sample_id
+        description: "circuit|session|driver|session_time_seconds"
+        data_tests: [unique, not_null]
+      - name: speed_kph
+        data_tests: [not_null]
+      - name: is_drs_open
+        description: "DRS codes 10, 12, 14 = flap open."

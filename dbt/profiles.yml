@@ -1,0 +1,23 @@
+# dbt looks for profiles.yml in the current folder first, so running dbt
+# from dbt/ uses this file. It contains NO secrets: S3 access goes through
+# DuckDB's AWS credential chain, using the "garage" AWS CLI profile.
+f1_garage:
+  target: local
+  outputs:
+    local:
+      type: duckdb
+      # Marts land in this local DuckDB file (git-ignored).
+      path: "{{ env_var('F1_DUCKDB_PATH', 'f1_garage.duckdb') }}"
+      threads: 4
+      extensions:
+        - httpfs   # read s3:// paths
+        - aws      # AWS credential chain (profiles, SSO, env vars)
+      secrets:
+        - type: s3
+          provider: credential_chain
+          chain: config
+          profile: garage
+          region: ap-southeast-2
+          # Don't fail when no AWS credentials are present: local-only runs
+          # (F1_RAW_ROOT=raw, the default) never touch S3.
+          validation: none

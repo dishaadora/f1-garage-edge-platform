@@ -1,0 +1,26 @@
+name: f1_garage
+version: "0.1.0"
+profile: f1_garage
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+vars:
+  # Root of the Hive-style raw layout: circuit=*/session=*/channel=*/*.parquet
+  # Local copy by default (see load_raw.py); point it at the bucket with
+  #   $env:F1_RAW_ROOT = "s3://<bucket-name>"
+  raw_root: "{{ env_var('F1_RAW_ROOT', 'raw') }}"
+
+models:
+  f1_garage:
+    # Staging/intermediate are cheap views over the Parquet files; marts are
+    # tables, so analysts' queries don't re-scan raw files every time.
+    staging:
+      +materialized: view
+    intermediate:
+      +materialized: view
+    marts:
+      +materialized: table

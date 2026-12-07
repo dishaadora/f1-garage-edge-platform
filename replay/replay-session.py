@@ -35,7 +35,8 @@ log = logging.getLogger("replay")
 def load_combined_timeline(year: int, grand_prix: str, session_type: str,
                             drivers: list[str], cache_dir: str,
                             lap_numbers: list[int] | None = None,
-                            lap_count: int = 5) -> pd.DataFrame:
+                            lap_count: int = 5,
+                            channels: tuple[str, ...] = ("car_data", "laps")) -> pd.DataFrame:
     """Pull telemetry for the given drivers and merge it into one
     time-sorted DataFrame, tagged by driver, lap number, and channel
     source.
@@ -46,12 +47,25 @@ def load_combined_timeline(year: int, grand_prix: str, session_type: str,
     N completed laps. Default 5 keeps replay/ingest fast to iterate on
     while still proving multi-lap analysis works. Pass 0 to replay
     every completed lap -- realistic, but slow to re-run while testing.
+    channels: which channels to send. ("laps",) alone sends one small
+    event per lap and no telemetry, so a whole race for every driver is
+    ~1,000 events instead of ~350,000 -- enough for sector/tyre analysis.
+    drivers: driver codes, or ["ALL"] for every driver in the session.
     """
     Path(cache_dir).mkdir(exist_ok=True)
     fastf1.Cache.enable_cache(cache_dir)
 
+    send_car = "car_data" in channels
+    send_laps = LAPS_SOURCE in channels
+
     session = fastf1.get_session(year, grand_prix, session_type)
-    session.load(laps=True, telemetry=True, weather=False, messages=False)
+    # Telemetry is the slow, large part of a FastF1 load; skip it when no
+    # car_data is being sent.
+    session.load(laps=True, telemetry=send_car, weather=False, messages=False)
+
+    if [d.upper() for d in drivers] == ["ALL"]:
+        drivers = sorted(session.laps["Driver"].dropna().unique().tolist())
+        log.info("Replaying all %d drivers: %s", len(drivers), " ".join(drivers))
 
     frames = []
     for driver in drivers:
@@ -82,11 +96,16 @@ def load_combined_timeline(year: int, grand_prix: str, session_type: str,
             # ends (lap["Time"]), the way a timing feed publishes it.
             # Emitted even if the lap's telemetry is missing below: the
             # lap still happened and its timing is still valid.
-            if pd.isna(lap["Time"]):
+            if not send_laps:
+                pass
+            elif pd.isna(lap["Time"]):
                 log.warning("Driver %s lap %s has no end time, no laps event",
                             driver, lap["LapNumber"])
             else:
                 frames.append(pd.DataFrame([lap_to_row(lap, driver)]))
+
+            if not send_car:
+                continue
 
             car = lap.get_car_data()
             car = car.reset_index(drop=True)
@@ -267,7 +286,7 @@ def main():
     parser.add_argument("--grand-prix", type=str, default="Monza")
     parser.add_argument("--session-type", type=str, default="R")
     parser.add_argument("--drivers", type=str, nargs="+", default=["VER"],
-                         help="Driver codes to replay, e.g. VER HAM")
+                         help="Driver codes to replay, e.g. VER HAM, or ALL for every driver")
     parser.add_argument("--laps", type=int, nargs="+", default=None,
                          help="Specific lap numbers to replay, e.g. 3 4 5. "
                               "Overrides --lap-count when given.")
@@ -282,11 +301,16 @@ def main():
     parser.add_argument("--start-offset", type=float, default=0.0,
                          help="Skip ahead this many seconds into the session.")
     parser.add_argument("--cache-dir", type=str, default="./ff1_cache")
+    parser.add_argument("--channels", nargs="+", choices=["car_data", LAPS_SOURCE],
+                         default=["car_data", LAPS_SOURCE],
+                         help="Channels to send (default both). '--channels laps' "
+                              "sends only lap timing: fast enough for a whole race, "
+                              "e.g. --drivers ALL --lap-count 0 --channels laps.")
     args = parser.parse_args()
 
     timeline = load_combined_timeline(
         args.year, args.grand_prix, args.session_type, args.drivers, args.cache_dir,
-        lap_numbers=args.laps, lap_count=args.lap_count
+        lap_numbers=args.laps, lap_count=args.lap_count, channels=tuple(args.channels)
     )
     replay(timeline, args.endpoint, args.speed, args.loop, args.start_offset)
 
