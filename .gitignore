@@ -53,3 +53,6 @@ dbt/dbt_packages/
 dbt/.user.yml
 dbt/*.duckdb
 dbt/*.duckdb.wal
+
+# Google OAuth client secret download
+client_secret_*.json

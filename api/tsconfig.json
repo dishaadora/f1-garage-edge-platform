@@ -1,0 +1,25 @@
+{
+  // Type-checks everything (src, tests, scripts). tsconfig.build.json narrows
+  // this to src/ for the compiled output in dist/.
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    // Real Node ESM: relative imports need the .js extension, exactly as
+    // Node will resolve them at runtime from dist/.
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "outDir": "dist",
+    "rootDir": ".",
+    "sourceMap": true
+  },
+  "include": ["src", "scripts", "vitest.config.ts"]
+}
