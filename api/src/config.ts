@@ -16,6 +16,9 @@ const schema = z.object({
   RAZORPAY_KEY_ID: z.string().regex(/^rzp_(test|live)_/, "must start with rzp_test_ or rzp_live_"),
   RAZORPAY_KEY_SECRET: z.string().min(1),
   RAZORPAY_WEBHOOK_SECRET: z.string().min(1),
+  // How often the API asks Razorpay about contributions whose webhook never
+  // arrived (src/payments/reconcile.ts). 0 turns it off.
+  RECONCILE_INTERVAL_MINUTES: z.coerce.number().int().min(0).max(1440).default(5),
 });
 
 export type Config = z.infer<typeof schema>;

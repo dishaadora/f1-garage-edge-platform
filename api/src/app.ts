@@ -54,7 +54,7 @@ export function createApp(deps: AppDeps): express.Express {
 
   // Webhook before CORS, sessions and the JSON parser: server-to-server,
   // raw body, authenticated by its HMAC signature alone.
-  app.use("/api/webhooks/razorpay", razorpayWebhookRouter({ pool: deps.pool, gateway: deps.gateway, notifier: deps.notifier }));
+  app.use("/api/webhooks/razorpay", razorpayWebhookRouter({ pool: deps.pool, gateway: deps.gateway, notifier: deps.notifier, logger: deps.logger }));
 
   // Browser-facing API: credentialed CORS for the frontend origin only.
   app.use(cors({ origin: deps.webOrigin, credentials: true }));

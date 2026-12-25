@@ -9,11 +9,17 @@
 // so the body must not be parsed and re-serialised first.
 import express, { Router } from "express";
 import type { Pool } from "../db.js";
+import type { Logger } from "../logger.js";
 import type { ContributionNotifier } from "../payments/events.js";
 import type { PaymentGateway } from "../payments/gateway.js";
 import { handleWebhookEvent } from "../payments/service.js";
 
-export function razorpayWebhookRouter(deps: { pool: Pool; gateway: PaymentGateway; notifier: ContributionNotifier }): Router {
+export function razorpayWebhookRouter(deps: {
+  pool: Pool;
+  gateway: PaymentGateway;
+  notifier: ContributionNotifier;
+  logger: Logger;
+}): Router {
   const router = Router();
 
   router.post("/", express.raw({ type: "*/*", limit: "1mb" }), async (req, res) => {
@@ -34,10 +40,11 @@ export function razorpayWebhookRouter(deps: { pool: Pool; gateway: PaymentGatewa
     }
     if (typeof event.event !== "string") return res.status(400).json({ error: "missing event type" });
 
-    await handleWebhookEvent(deps, { eventId, event: event.event, payload: event.payload });
-    // 200 tells Razorpay "done, don't retry". Any thrown error becomes a 5xx,
-    // and Razorpay retries later; dedupe on eventId makes that safe.
-    res.status(200).json({ ok: true });
+    const result = await handleWebhookEvent(deps, { eventId, event: event.event, payload: event.payload });
+    // 200 tells Razorpay "done, don't retry", also for events we ignore or
+    // have seen before. Any thrown error becomes a 5xx and Razorpay retries
+    // later; dedupe on eventId makes that safe.
+    res.status(200).json({ ok: true, result });
   });
 
   return router;

@@ -38,6 +38,7 @@ export class RazorpayGateway implements PaymentGateway {
       orderId: p.order_id,
       status: p.status,
       amountPaise: Number(p.amount),
+      currency: p.currency,
       method: p.method,
       vpa: p.vpa ?? null,
       errorDescription: p.error_description ?? null,

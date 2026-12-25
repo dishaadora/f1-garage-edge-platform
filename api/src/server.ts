@@ -8,6 +8,7 @@ import { loadConfig } from "./config.js";
 import { createPool } from "./db.js";
 import { createLogger } from "./logger.js";
 import { RazorpayGateway } from "./payments/razorpay-gateway.js";
+import { reconcilePendingContributions } from "./payments/reconcile.js";
 import { createRealtime } from "./realtime/socket.js";
 
 const config = loadConfig();
@@ -49,6 +50,23 @@ httpServer.listen(config.PORT, () => {
   logger.info({ port: config.PORT, webOrigin: config.WEB_ORIGIN }, "garage-api listening (REST + socket.io)");
 });
 
+// Reconciliation runs inside the API process (not a separate cron job) so
+// that a contribution it fixes is pushed over socket.io like a webhook would.
+// A run is skipped while the previous one is still going.
+let reconcileRunning = false;
+const reconcileTimer =
+  config.RECONCILE_INTERVAL_MINUTES > 0
+    ? setInterval(() => {
+        if (reconcileRunning) return;
+        reconcileRunning = true;
+        reconcilePendingContributions({ pool, gateway, notifier: realtime, logger })
+          .catch((err: unknown) => logger.error({ err }, "reconciliation run failed"))
+          .finally(() => {
+            reconcileRunning = false;
+          });
+      }, config.RECONCILE_INTERVAL_MINUTES * 60_000)
+    : undefined;
+
 let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
@@ -56,6 +74,7 @@ async function shutdown(signal: string): Promise<void> {
   logger.info({ signal }, "shutting down");
   // Force exit if something hangs, well inside Kubernetes' 30 s grace period.
   setTimeout(() => process.exit(1), 10_000).unref();
+  clearInterval(reconcileTimer);
   await realtime.close(); // closes sockets and the HTTP server; in-flight requests finish
   await pool.end();
   logger.info("shutdown complete");

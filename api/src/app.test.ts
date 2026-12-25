@@ -53,14 +53,14 @@ describe("POST /api/webhooks/razorpay", () => {
     expect(res.status).toBe(400);
   });
 
-  it("passes a correctly signed event on to the handler (501 until step 4)", async () => {
+  it("passes a correctly signed event on to the handler (500 with the database down, so Razorpay retries)", async () => {
     const res = await request(t.url)
       .post("/api/webhooks/razorpay")
       .set("content-type", "application/json")
       .set("x-razorpay-signature", sign(body))
       .set("x-razorpay-event-id", "evt_1")
       .send(body);
-    expect(res.status).toBe(501);
+    expect(res.status).toBe(500);
   });
 
   it("needs no session cookie and no CORS (server-to-server)", async () => {
@@ -117,28 +117,29 @@ describe("REST guards and validation", () => {
   });
 
   it("POST /api/payments/orders needs a session (401), then a profile (403)", async () => {
-    const body = { amountInr: "100", idempotencyKey: randomUUID() };
+    const body = { artifactSlug: "macbook-pro", amountInr: "100", idempotencyKey: randomUUID() };
     expect((await request(t.url).post("/api/payments/orders").send(body)).status).toBe(401);
     const cookie = await login(t.url, null);
     expect((await request(t.url).post("/api/payments/orders").set("cookie", cookie).send(body)).status).toBe(403);
   });
 
-  it("POST /api/payments/orders validates amount and idempotency key", async () => {
+  it("POST /api/payments/orders validates artifact, amount and idempotency key", async () => {
     const cookie = await login(t.url, "user-1");
+    const ok = { artifactSlug: "macbook-pro", amountInr: "100", idempotencyKey: randomUUID() };
     const bad = [
-      { amountInr: "9.99", idempotencyKey: randomUUID() },
-      { amountInr: "100.001", idempotencyKey: randomUUID() },
-      { amountInr: "100", idempotencyKey: "not-a-uuid" },
+      { ...ok, amountInr: "9.99" },
+      { ...ok, amountInr: "100.001" },
+      { ...ok, amountInr: "100001" },
+      { ...ok, idempotencyKey: "not-a-uuid" },
+      { ...ok, artifactSlug: "../etc/passwd" },
+      { amountInr: "100", idempotencyKey: randomUUID() },
     ];
     for (const body of bad) {
       const res = await request(t.url).post("/api/payments/orders").set("cookie", cookie).send(body);
       expect(res.status, JSON.stringify(body)).toBe(400);
     }
-    const ok = await request(t.url)
-      .post("/api/payments/orders")
-      .set("cookie", cookie)
-      .send({ amountInr: "100", idempotencyKey: randomUUID() });
-    expect(ok.status).toBe(501); // valid request reaches the service stub
+    const res = await request(t.url).post("/api/payments/orders").set("cookie", cookie).send(ok);
+    expect(res.status).toBe(500); // valid request reaches the service, whose database is down
   });
 
   it("rejects non-JSON POST bodies with 415 (CSRF defence)", async () => {

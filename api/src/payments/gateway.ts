@@ -25,6 +25,7 @@ export interface GatewayPayment {
   orderId: string;
   status: GatewayPaymentStatus;
   amountPaise: number;
+  currency: string;
   method: string;
   vpa: string | null;
   errorDescription: string | null;

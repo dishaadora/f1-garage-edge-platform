@@ -1,7 +1,6 @@
 // Shared REST plumbing: JSON errors, auth guards, and CSRF/content-type checks.
 import type { ErrorRequestHandler, RequestHandler } from "express";
 import type { Logger } from "../logger.js";
-import { NotImplementedError } from "../payments/service.js";
 
 /** Throw from a handler to send `{ error }` with a specific status. */
 export class HttpError extends Error {
@@ -45,7 +44,6 @@ export const notFound: RequestHandler = (_req, _res, next) => next(new HttpError
 export function errorHandler(logger: Logger): ErrorRequestHandler {
   return (err, req, res, _next) => {
     if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
-    if (err instanceof NotImplementedError) return res.status(501).json({ error: err.message });
     // body-parser errors (malformed JSON, too large) carry a status
     const status = typeof err?.status === "number" && err.status >= 400 && err.status < 500 ? err.status : 500;
     if (status === 500) logger.error({ err, path: req.path }, "unhandled error");

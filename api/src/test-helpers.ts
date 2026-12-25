@@ -46,7 +46,7 @@ export interface TestServer {
  * POST /test/login, that puts an identity in the session (standing in for the
  * Google round trip, which can't run in a unit test).
  */
-export async function startTestServer(opts: { pool?: Pool } = {}): Promise<TestServer> {
+export async function startTestServer(opts: { pool?: Pool; gateway?: PaymentGateway } = {}): Promise<TestServer> {
   const logger = createLogger("silent", false);
   const sessionMiddleware = createSessionMiddleware({ secret: "x".repeat(32), secureCookie: false }); // memory store
   // Same wiring order as server.ts: handler first, then socket.io.
@@ -57,7 +57,7 @@ export async function startTestServer(opts: { pool?: Pool } = {}): Promise<TestS
 
   const app = createApp({
     pool: opts.pool ?? deadPool,
-    gateway: fakeGateway,
+    gateway: opts.gateway ?? fakeGateway,
     google: new Google("id", "secret", "http://localhost:4000/api/auth/google/callback"),
     sessionMiddleware,
     notifier: {
